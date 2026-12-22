@@ -1,0 +1,209 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "csr_input.h"
+#include "sequential.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+typedef struct {
+    const char *path;
+    int size, per_row, warmup, samples, repeat;
+    uint32_t seed;
+    bool csv;
+} Options;
+
+static void usage(FILE *out) {
+    fprintf(out,
+        "Usage: spmv_bench [--matrix FILE | --size N --per-row K --seed S]\n"
+        "                  [--warmup W] [--samples M] [--repeat R] [--csv]\n"
+        "Defaults: N=65536 K=16 S=2026 W=5 M=9 R=10\n"
+        "Input file: rows cols entries, followed by 1-based row column value triples.\n"
+        "Each sample times R calls to the original serial FP32 kernel with fixed x.\n");
+}
+
+static bool parse_options(int argc, char **argv, Options *opt) {
+    bool generated = false;
+    for (int i = 1; i < argc; ++i) {
+        const char *key = argv[i];
+        if (!strcmp(key, "--csv")) {
+            opt->csv = true;
+            continue;
+        }
+        if (++i == argc) return false;
+        const char *s = argv[i];
+        if (!strcmp(key, "--matrix")) {
+            if (opt->path || !*s) return false;
+            opt->path = s;
+            continue;
+        }
+        if (!*s || strspn(s, "0123456789") != strlen(s)) return false;
+        char *end;
+        errno = 0;
+        unsigned long value = strtoul(s, &end, 10);
+        if (errno || *end || value > UINT32_MAX) return false;
+        if (!strcmp(key, "--size") && value > 0 && value <= CSR_MAX_DIM) {
+            opt->size = (int)value;
+            generated = true;
+        } else if (!strcmp(key, "--per-row") && value <= CSR_MAX_DIM) {
+            opt->per_row = (int)value;
+            generated = true;
+        } else if (!strcmp(key, "--seed")) {
+            opt->seed = (uint32_t)value;
+            generated = true;
+        } else if (!strcmp(key, "--warmup") && value <= 1000000) {
+            opt->warmup = (int)value;
+        } else if (!strcmp(key, "--samples") && value > 0 && value <= 10000) {
+            opt->samples = (int)value;
+        } else if (!strcmp(key, "--repeat") && value > 0 && value <= 10000000) {
+            opt->repeat = (int)value;
+        } else {
+            return false;
+        }
+    }
+    if (opt->path) return !generated;
+    return opt->per_row <= opt->size &&
+           (int64_t)opt->size * opt->per_row <= CSR_MAX_NNZ;
+}
+
+#ifdef _WIN32
+static LARGE_INTEGER frequency;
+
+static double now(void) {
+    LARGE_INTEGER ticks;
+    if (!QueryPerformanceCounter(&ticks)) return NAN;
+    return (double)ticks.QuadPart / (double)frequency.QuadPart;
+}
+#else
+static double now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return NAN;
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+#endif
+
+/* Scale the error budget by the absolute dot product terms, so that
+   cancellation near zero does not turn a small error into a false alarm. */
+static bool verify(const CsrMatrix *a, const float *x, const float *y,
+                   double *max_error, double *checksum) {
+    for (int i = 0; i < a->rows; ++i) {
+        double ref = 0.0, scale = 0.0;
+        for (int j = a->row_ptr[i]; j < a->row_ptr[i + 1]; ++j) {
+            double term = (double)a->values[j] * x[a->col_ind[j]];
+            ref += term;
+            scale += fabs(term);
+        }
+        double error = fabs((double)y[i] - ref);
+        if (!isfinite(y[i]) || !isfinite(ref) || error > 1e-6 + 1e-5 * scale) {
+            fprintf(stderr, "Validation failed at row %d: serial=%.9g reference=%.17g\n",
+                    i, (double)y[i], ref);
+            return false;
+        }
+        if (error > *max_error) *max_error = error;
+        *checksum += (double)y[i] * (1 + i % 31);
+    }
+    return true;
+}
+
+static int compare_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static bool benchmark(const CsrMatrix *a, const Options *opt) {
+    bool ok = false;
+    float *x = malloc((size_t)a->cols * sizeof *x);
+    float *y = malloc((size_t)a->rows * sizeof *y);
+    double *times = malloc((size_t)opt->samples * sizeof *times);
+    if (!x || !y || !times) {
+        fputs("Could not allocate vectors or timing samples.\n", stderr);
+        goto cleanup;
+    }
+
+    /* Deterministic, non-constant input, independent of the matrix generator. */
+    for (int i = 0; i < a->cols; ++i) {
+        uint32_t bits = (uint32_t)i * UINT32_C(2654435761);
+        x[i] = (float)(bits >> 8) / 8388608.0f - 1.0f;
+    }
+    for (int i = 0; i < a->rows; ++i) y[i] = NAN;
+    for (int i = 0; i < opt->warmup; ++i)
+        spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
+
+    for (int s = 0; s < opt->samples; ++s) {
+        double start = now();
+        for (int i = 0; i < opt->repeat; ++i)
+            spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
+        double elapsed = now() - start;
+        if (!isfinite(elapsed) || elapsed <= 0.0) {
+            fputs("Invalid timer reading. Increase --repeat for tiny inputs.\n", stderr);
+            goto cleanup;
+        }
+        times[s] = elapsed * 1000.0;
+    }
+
+    double max_error = 0.0, checksum = 0.0;
+    if (!verify(a, x, y, &max_error, &checksum)) goto cleanup;
+    if (opt->csv) {
+        puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum");
+        for (int i = 0; i < opt->samples; ++i)
+            printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g\n",
+                   a->rows, a->cols, a->nnz, opt->warmup, opt->repeat, i + 1,
+                   times[i], max_error, checksum);
+    } else {
+        qsort(times, (size_t)opt->samples, sizeof *times, compare_double);
+        double median = 0.5 * (times[(opt->samples - 1) / 2] +
+                               times[opt->samples / 2]) / opt->repeat;
+        printf("Serial CSR FP32 | %d x %d | nnz=%d\n", a->rows, a->cols, a->nnz);
+        if (opt->path) printf("File: %s\n", opt->path);
+        else printf("Generated: per_row=%d seed=%lu\n", opt->per_row, (unsigned long)opt->seed);
+        printf("Warmup=%d samples=%d repeat=%d\n", opt->warmup, opt->samples, opt->repeat);
+        printf("Median: %.9f ms/call | %.4f GFLOP/s\n", median, 2.0 * a->nnz / (median * 1e6));
+        printf("Validation: PASS | max_abs_error=%.6g | checksum=%.17g\n", max_error, checksum);
+    }
+    ok = true;
+cleanup:
+    free(x);
+    free(y);
+    free(times);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    Options opt = {.size = 65536, .per_row = 16, .seed = 2026,
+                   .warmup = 5, .samples = 9, .repeat = 10};
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        usage(stdout);
+        return 0;
+    }
+    if (!parse_options(argc, argv, &opt)) {
+        usage(stderr);
+        return 2;
+    }
+#ifdef _WIN32
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        fputs("High resolution timer unavailable.\n", stderr);
+        return 1;
+    }
+#endif
+    CsrMatrix a = {0};
+    bool loaded = opt.path ? csr_load(&a, opt.path) :
+        csr_generate(&a, opt.size, opt.size, opt.per_row, opt.seed);
+    if (!loaded) {
+        fputs("Cannot load or generate CSR input. Check format, dimensions and memory.\n", stderr);
+        return 1;
+    }
+    bool ok = benchmark(&a, &opt);
+    csr_free(&a);
+    return ok ? 0 : 1;
+}
