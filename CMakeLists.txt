@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Labjz VERSION 1.0 LANGUAGES C)
+project(Labjz VERSION 1.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -18,8 +18,13 @@ if(UNIX)
     target_link_libraries(csr PUBLIC m)
 endif()
 
+find_package(OpenMP REQUIRED COMPONENTS C)
+add_library(csr_openmp STATIC src/spmv_omp.c)
+target_include_directories(csr_openmp PUBLIC include)
+target_link_libraries(csr_openmp PUBLIC OpenMP::OpenMP_C)
+
 add_executable(spmv_bench src/benchmark.c)
-target_link_libraries(spmv_bench PRIVATE csr)
+target_link_libraries(spmv_bench PRIVATE csr csr_openmp)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -42,4 +47,20 @@ if(BUILD_TESTING)
     add_test(NAME overflow COMMAND spmv_bench --size 1000000 --per-row 1000000)
     set_tests_properties(invalid_width invalid_repeat conflicting_input overflow
         PROPERTIES WILL_FAIL TRUE)
+
+    add_executable(test_openmp test/test_openmp.c)
+    target_link_libraries(test_openmp PRIVATE csr csr_openmp)
+    add_test(NAME openmp_rows COMMAND test_openmp)
+    add_test(NAME openmp_one COMMAND spmv_bench --threads 1 --size 1024 --csv)
+    set_tests_properties(openmp_one PROPERTIES PASS_REGULAR_EXPRESSION ",openmp,1")
+    add_test(NAME openmp_empty COMMAND spmv_bench --size 13 --per-row 0 --threads 4)
+    foreach(matrix IN ITEMS arc130 cavity02)
+        add_test(NAME openmp_${matrix} COMMAND spmv_bench
+            --matrix "${CMAKE_CURRENT_SOURCE_DIR}/data/${matrix}.mtx" --threads 4)
+    endforeach()
+    add_test(NAME invalid_threads COMMAND spmv_bench --threads 0)
+    add_test(NAME excessive_threads COMMAND spmv_bench --threads 257)
+    add_test(NAME limited_team COMMAND spmv_bench --threads 4 --size 256 --csv)
+    set_tests_properties(limited_team PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
+    set_tests_properties(invalid_threads excessive_threads limited_team PROPERTIES WILL_FAIL TRUE)
 endif()

@@ -4,9 +4,11 @@
 
 #include "csr_input.h"
 #include "sequential.h"
+#include "spmv_omp.h"
 
 #include <errno.h>
 #include <math.h>
+#include <omp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,7 @@
 typedef struct {
     const char *path;
     int size, per_row, warmup, samples, repeat;
+    int threads; /* zero selects the original serial kernel */
     uint32_t seed;
     bool csv;
 } Options;
@@ -27,10 +30,11 @@ typedef struct {
 static void usage(FILE *out) {
     fprintf(out,
         "Usage: spmv_bench [--matrix FILE | --size N --per-row K --seed S]\n"
-        "                  [--warmup W] [--samples M] [--repeat R] [--csv]\n"
+        "                  [--warmup W] [--samples M] [--repeat R] [--threads P] [--csv]\n"
         "Defaults: N=65536 K=16 S=2026 W=5 M=9 R=10\n"
         "Input file: rows cols entries, followed by 1-based row column value triples.\n"
-        "Each sample times R calls to the original serial FP32 kernel with fixed x.\n");
+        "Default: original serial kernel. --threads P uses OpenMP, including P=1.\n"
+        "P must be 1..256. Each sample times R calls with fixed x.\n");
 }
 
 static bool parse_options(int argc, char **argv, Options *opt) {
@@ -62,6 +66,8 @@ static bool parse_options(int argc, char **argv, Options *opt) {
         } else if (!strcmp(key, "--seed")) {
             opt->seed = (uint32_t)value;
             generated = true;
+        } else if (!strcmp(key, "--threads") && !opt->threads && value > 0 && value <= 256) {
+            opt->threads = (int)value;
         } else if (!strcmp(key, "--warmup") && value <= 1000000) {
             opt->warmup = (int)value;
         } else if (!strcmp(key, "--samples") && value > 0 && value <= 10000) {
@@ -106,12 +112,48 @@ static bool verify(const CsrMatrix *a, const float *x, const float *y,
         }
         double error = fabs((double)y[i] - ref);
         if (!isfinite(y[i]) || !isfinite(ref) || error > 1e-6 + 1e-5 * scale) {
-            fprintf(stderr, "Validation failed at row %d: serial=%.9g reference=%.17g\n",
+            fprintf(stderr, "Validation failed at row %d: result=%.9g reference=%.17g\n",
                     i, (double)y[i], ref);
             return false;
         }
         if (error > *max_error) *max_error = error;
         *checksum += (double)y[i] * (1 + i % 31);
+    }
+    return true;
+}
+
+static bool compare_serial(const CsrMatrix *a, const float *x, const float *y) {
+    float *expected = malloc((size_t)a->rows * sizeof *expected);
+    if (!expected) {
+        fputs("Could not allocate serial reference.\n", stderr);
+        return false;
+    }
+    spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, expected);
+    for (int i = 0; i < a->rows; ++i) {
+        if (y[i] != expected[i]) {
+            fprintf(stderr, "Row %d differs: OpenMP=%.9g serial=%.9g\n",
+                    i, (double)y[i], (double)expected[i]);
+            free(expected);
+            return false;
+        }
+    }
+    free(expected);
+    return true;
+}
+
+static bool run_batch(const CsrMatrix *a, const float *x, float *y, int threads, int count) {
+    if (!threads) {
+        for (int i = 0; i < count; ++i)
+            spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
+    } else {
+        for (int i = 0; i < count; ++i) {
+            int team = spmv_csr_omp(a->row_ptr, a->col_ind, a->values, a->rows, x, y, threads);
+            if (team != threads) {
+                fprintf(stderr, "Requested %d threads, OpenMP supplied %d. Check OMP_THREAD_LIMIT.\n",
+                        threads, team);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -137,13 +179,12 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
         x[i] = (float)(bits >> 8) / 8388608.0f - 1.0f;
     }
     for (int i = 0; i < a->rows; ++i) y[i] = NAN;
-    for (int i = 0; i < opt->warmup; ++i)
-        spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
+    if (opt->threads) omp_set_dynamic(0);
+    if (!run_batch(a, x, y, opt->threads, opt->warmup)) goto cleanup;
 
     for (int s = 0; s < opt->samples; ++s) {
         double start = now();
-        for (int i = 0; i < opt->repeat; ++i)
-            spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
+        if (!run_batch(a, x, y, opt->threads, opt->repeat)) goto cleanup;
         double elapsed = now() - start;
         if (!isfinite(elapsed) || elapsed <= 0.0) {
             fputs("Invalid timer reading. Increase --repeat for tiny inputs.\n", stderr);
@@ -154,22 +195,27 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
 
     double max_error = 0.0, checksum = 0.0;
     if (!verify(a, x, y, &max_error, &checksum)) goto cleanup;
+    if (opt->threads && !compare_serial(a, x, y)) goto cleanup;
+    const char *kernel = opt->threads ? "openmp" : "serial";
+    int team = opt->threads ? opt->threads : 1;
     if (opt->csv) {
-        puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum");
+        puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum,kernel,threads");
         for (int i = 0; i < opt->samples; ++i)
-            printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g\n",
+            printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g,%s,%d\n",
                    a->rows, a->cols, a->nnz, opt->warmup, opt->repeat, i + 1,
-                   times[i], max_error, checksum);
+                   times[i], max_error, checksum, kernel, team);
     } else {
         qsort(times, (size_t)opt->samples, sizeof *times, compare_double);
         double median = 0.5 * (times[(opt->samples - 1) / 2] +
                                times[opt->samples / 2]) / opt->repeat;
-        printf("Serial CSR FP32 | %d x %d | nnz=%d\n", a->rows, a->cols, a->nnz);
+        printf("%s CSR FP32 | threads=%d | %d x %d | nnz=%d\n",
+               opt->threads ? "OpenMP" : "Serial", team, a->rows, a->cols, a->nnz);
         if (opt->path) printf("File: %s\n", opt->path);
         else printf("Generated: per_row=%d seed=%lu\n", opt->per_row, (unsigned long)opt->seed);
         printf("Warmup=%d samples=%d repeat=%d\n", opt->warmup, opt->samples, opt->repeat);
         printf("Median: %.9f ms/call | %.4f GFLOP/s\n", median, 2.0 * a->nnz / (median * 1e6));
         printf("Validation: PASS | max_abs_error=%.6g | checksum=%.17g\n", max_error, checksum);
+        if (opt->threads) puts("Serial FP32 comparison: exact match");
     }
     ok = true;
 cleanup:

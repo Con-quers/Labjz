@@ -1,4 +1,4 @@
-"""Build, test and collect a reproducible V1.0 CPU baseline (standard library only)."""
+"""Build, test and measure serial CSR. Shared helpers for the OpenMP comparison."""
 
 import argparse
 import csv
@@ -30,24 +30,27 @@ def build_and_test():
     return BUILD / ("spmv_bench.exe" if os.name == "nt" else "spmv_bench")
 
 
-def pin_cpu(cpu):
-    """Limit just this runner and its benchmark children, after building and testing."""
-    if cpu is None:
+def set_cpus(cpus):
+    """Limit the runner and its subsequent benchmark children to a CPU set."""
+    if cpus is None:
         return
-    if not 0 <= cpu < (os.cpu_count() or 1):
+    if not cpus or any(not 0 <= cpu < (os.cpu_count() or 1) for cpu in cpus):
         raise ValueError("Logical CPU number is out of range")
     if os.name == "nt":
         import ctypes
-        if cpu >= 8 * ctypes.sizeof(ctypes.c_size_t):
+        if max(cpus) >= 8 * ctypes.sizeof(ctypes.c_size_t):
             raise ValueError("This runner supports a single Windows processor group")
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         current = ctypes.c_void_p(-1)  # Windows pseudo-handle for this process
-        if not kernel.SetProcessAffinityMask(current, ctypes.c_size_t(1 << cpu)):
+        mask = sum(1 << cpu for cpu in set(cpus))
+        if not kernel.SetProcessAffinityMask(current, ctypes.c_size_t(mask)):
             raise ctypes.WinError(ctypes.get_last_error())
     elif hasattr(os, "sched_setaffinity"):
-        os.sched_setaffinity(0, {cpu})
+        os.sched_setaffinity(0, set(cpus))
+        if os.sched_getaffinity(0) != set(cpus):
+            raise RuntimeError("The OS could not apply the full requested CPU set")
     else:
-        raise ValueError("CPU pinning unsupported on this system, omit --cpu")
+        raise ValueError("CPU pinning unsupported on this system, omit affinity options")
 
 
 def machine():
@@ -78,49 +81,66 @@ def metadata():
     cache = (BUILD / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
     compiler = next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_C_COMPILER:"))
     commands = json.loads((BUILD / "compile_commands.json").read_text(encoding="utf-8"))
-    command = next(item["command"] for item in commands if Path(item["file"]).name == "sequential.c")
-    flags = [s for s in command.split() if s.startswith(("-O", "-f", "-m", "-std=", "-D", "-W"))]
+
+    def flags(source):
+        command = next(item["command"] for item in commands if Path(item["file"]).name == source)
+        return [s for s in command.split() if s.startswith(("-O", "-f", "-m", "-std=", "-D", "-W"))]
+
     sources = ("CMakeLists.txt", "src/sequential.c", "src/csr_input.c", "src/benchmark.c",
                "include/sequential.h", "include/csr_input.h", "scripts/run_baseline.py",
-               "test/test_kernel.c", "test/test_input.c")
+               "test/test_kernel.c", "test/test_input.c", "test/test_openmp.c",
+               "src/spmv_omp.c", "include/spmv_omp.h", "scripts/run_openmp.py")
     hashes = {s: hashlib.sha256((ROOT / s).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
               for s in sources}
     versions = {name: subprocess.check_output([path, "--version"], text=True).splitlines()[0]
                 for name, path in (("gcc", compiler), ("cmake", "cmake"), ("ninja", "ninja"))}
-    return {"version": "V1.0", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            **machine(), "python": platform.python_version(), **versions, "compiler_flags": flags,
-            "kernel": "spmv_csr", "precision": "FP32", "threads": 1,
+    return {"version": "V1.1", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            **machine(), "python": platform.python_version(), **versions,
+            "compiler_flags": flags("sequential.c"), "openmp_flags": flags("spmv_omp.c"),
+            "precision": "FP32",
             "timer": "QueryPerformanceCounter" if os.name == "nt" else "CLOCK_MONOTONIC",
             "source_sha256_lf": hashes}
 
 
-def measure(exe, size, width):
+def measure(exe, size, width, threads=None):
     repeat = max(1, ENTRIES_PER_SAMPLE // (size * width))
     args = [str(exe), "--size", str(size), "--per-row", str(width), "--seed", str(SEED),
             "--warmup", str(WARMUP), "--samples", str(SAMPLES), "--repeat", str(repeat), "--csv"]
+    kernel = "serial" if threads is None else "openmp"
+    if threads is not None:
+        args.extend(["--threads", str(threads)])
     rows = list(csv.DictReader(subprocess.check_output(args, text=True).splitlines()))
     if len(rows) != SAMPLES:
         raise ValueError("Incomplete sample set")
-    ms = []
     for index, row in enumerate(rows, start=1):
         actual = tuple(int(row[k]) for k in ("rows", "cols", "nnz", "warmup", "repeat", "sample"))
         if actual != (size, size, size * width, WARMUP, repeat, index):
             raise ValueError(f"Unexpected benchmark configuration: {actual}")
+        if row["kernel"] != kernel or int(row["threads"]) != (threads or 1):
+            raise ValueError("Unexpected kernel or team size")
         elapsed = float(row["elapsed_ms"])
         if not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("Invalid sample duration")
-        ms.append(elapsed / repeat)
         row.update(seed=SEED, per_row=width)
+    return rows
+
+
+def summarize(rows):
+    """Aggregate per-call times for one kernel, team size and matrix."""
+    first = rows[0]
+    size, width = int(first["rows"]), int(first["per_row"])
+    ms = [float(row["elapsed_ms"]) / int(row["repeat"]) for row in rows]
     center = median(ms)
     mad = median(abs(t - center) for t in ms)
-    summary = dict(size=size, per_row=width, nnz=size * width, sparsity=f"{1-width/size:.12f}",
-                   seed=SEED, warmup=WARMUP, samples=SAMPLES, repeat=repeat,
-                   median_ms=f"{center:.9f}", mad_ms=f"{mad:.9f}",
+    summary = dict(kernel=first["kernel"], threads=int(first["threads"]), size=size, per_row=width,
+                   nnz=size * width, sparsity=f"{1-width/size:.12f}",
+                   seed=SEED, warmup=WARMUP, samples=len(rows), repeat=int(first["repeat"]),
+                   median_ms=f"{center:.12f}", mad_ms=f"{mad:.12f}",
                    gflops=f"{2*size*width/(center*1e6):.6f}",
                    max_abs_error=rows[0]["max_abs_error"], checksum=rows[0]["checksum"])
-    print(f"N={size:6d}  K={width:2d}  median={center:10.6f} ms  "
+    print(f"{first['kernel']:6s} p={summary['threads']:2d} N={size:6d} K={width:2d} median={center:10.6f} ms  "
           f"MAD={mad:.6f} ms  {summary['gflops']} GFLOP/s", flush=True)
-    return rows, summary
+    return summary
 
 
 def write_csv(path, rows):
@@ -128,6 +148,16 @@ def write_csv(path, rows):
         writer = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def save_results(out, info, raw, summaries):
+    out.mkdir(parents=True, exist_ok=True)
+    write_csv(out / "samples.csv", raw)
+    write_csv(out / "summary.csv", summaries)
+    with (out / "environment.json").open("x", encoding="utf-8") as f:
+        json.dump(info, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print(f"Validated {len(summaries)} configurations, saved {len(raw)} samples to {out}")
 
 
 def main():
@@ -139,22 +169,16 @@ def main():
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         parser.error(f"Refusing to overwrite existing results: {out}")
     exe = build_and_test()
-    pin_cpu(args.cpu)
+    set_cpus([args.cpu] if args.cpu is not None else None)
     info = metadata()
-    info["logical_cpu"] = args.cpu
+    info.update(kernel="spmv_csr", threads=1, logical_cpu=args.cpu)
     raw, summaries = [], []
     for size in SIZES:
         for width in WIDTHS:
-            rows, summary = measure(exe, size, width)
+            rows = measure(exe, size, width)
             raw.extend(rows)
-            summaries.append(summary)
-    out.mkdir(parents=True, exist_ok=True)
-    write_csv(out / "samples.csv", raw)
-    write_csv(out / "summary.csv", summaries)
-    with (out / "environment.json").open("x", encoding="utf-8") as f:
-        json.dump(info, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    print(f"Validated {len(summaries)} matrices, saved {len(raw)} samples to {out}")
+            summaries.append(summarize(rows))
+    save_results(out, info, raw, summaries)
 
 
 if __name__ == "__main__":

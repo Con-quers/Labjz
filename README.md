@@ -1,26 +1,53 @@
 # Labjz · CSR 稀疏矩阵向量乘法
 
-V1.0 为单线程 CPU 建立基线。程序计算 `y = Ax`，用双精度参考值检查每一行，再报告单次乘法耗时和吞吐量。正式实验比较三个方阵规模和三种每行非零元数量。
+V1.1 将 `y = Ax` 的计算按行分给多个 CPU 线程，比较原串行实现和 OpenMP 的 1、2、4、8、16、32 线程。每种配置都用同一组输入，计时结束后验证结果。历史串行基线见 [V1.0](https://github.com/Con-quers/Labjz/tree/2cdf81d498cbbcf08073514ac86d0f5b6d898449)。
 
 本项目基于 [eliazonta/SpMV 的 97094d8 版本](https://github.com/eliazonta/SpMV/tree/97094d80f0956ac43f2232784e06a6e225a503af)，沿用 [MIT 许可证](LICENSE.md)。[原始串行核](src/sequential.c)保持不变。新增的 [C11 测量入口](src/benchmark.c) 使用固定输入向量，单独计量乘法循环。原版 `src/main.c` 会在迭代间回填向量，计时范围也包括复制和清零。两种入口的耗时不能直接比较。
 
 ## 复现实验
 
-使用 GCC、CMake 3.16 或更高版本、Ninja 和 Python 3.9 或更高版本。Python 脚本只依赖标准库。以下命令在核心仓库根目录执行。
+需要带 OpenMP 运行库的 GCC、CMake 3.16 或更高版本、Ninja 和 Python 3.9 或更高版本。构建和测量只使用 Python 标准库。以下命令在核心仓库根目录执行。
+
+### 串行与 OpenMP 对照
+
+```powershell
+python scripts/run_openmp.py
+```
+
+默认由操作系统选择可用处理器，运行 9 种输入、每种 7 个配置。脚本会先构建 Release 并运行测试。若可用逻辑处理器少于 32 个，可以用 `--threads 1 2 4 8` 选择较小的线程数组合，串行对照始终保留。
+
+本机正式实验指定了逻辑处理器顺序。以下编号适用于本次测量的 i9-13980HX，换机时需重新核对拓扑。
+
+```powershell
+python scripts/run_openmp.py --cpu-order 2 4 6 8 10 12 14 0 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 1 3 5 7 9 11 13 15
+```
+
+`--cpu-order` 给出允许使用的逻辑处理器编号。串行与 OpenMP 单线程都使用第一个编号，p 线程使用前 p 个编号组成的集合。该设置仅限制测量进程的可用 CPU 范围，具体线程在集合内由系统调度。
+
+### 仅测原始串行核
 
 ```powershell
 python scripts/run_baseline.py --cpu 2
 ```
 
-这条命令依次完成 Release 构建、CTest、九组测量和结果导出。编号从 0 开始，`--cpu 2` 将测量进程限制在第 3 个逻辑处理器。若该编号不可用，换成允许使用的编号或省略此参数。省略时由系统调度。比较不同实现时请保持硬件、编译参数、数据、计时方法和线程放置策略一致。
+这条命令单独测量九组串行输入。编号从 0 开始，`--cpu 2` 将测量进程限制在第 3 个逻辑处理器。若该编号不可用，换成允许使用的编号或省略此参数。
+
+### 输出与绘图
 
 每次运行将数据保存在 `build/runs/<时间戳>/`。可用 `--output <目录>` 指定新目录或空目录，已有结果不会被覆盖。
 
 | 文件 | 用途 |
 | --- | --- |
 | `environment.json` | CPU、系统、编译器、编译参数、计时器、逻辑处理器编号和源文件校验值 |
-| `samples.csv` | 每批测量的原始耗时，单位为毫秒 |
-| `summary.csv` | 每种输入的单次耗时中位数、离散程度、吞吐量和数值校验结果 |
+| `samples.csv` | 每批原始毫秒数。对照实验还记录轮次 round 和轮内位置 position |
+| `summary.csv` | 每种输入与线程配置的单次耗时中位数、MAD、吞吐量和校验结果。对照实验另有加速比和并行效率 |
+
+可选的 [绘图脚本](scripts/plot_openmp.py) 依赖 Matplotlib，读取完整六档线程数的汇总表。下例使用新的输出目录，重复运行请换目录名。
+
+```powershell
+python scripts/run_openmp.py --output build/example
+python scripts/plot_openmp.py build/example/summary.csv build/example/speedup.png
+```
 
 实际测量数据保存在[资料仓库](https://github.com/Con-quers/Labjz-materials)。`build/` 下的编译产物和临时运行记录由 Git 忽略。
 
@@ -31,10 +58,21 @@ cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPIL
 cmake --build build/release
 ctest --test-dir build/release --output-on-failure
 .\build\release\spmv_bench.exe --size 65536 --per-row 16 --seed 2026 --warmup 5 --samples 9 --repeat 32
+.\build\release\spmv_bench.exe --size 65536 --per-row 16 --seed 2026 --warmup 5 --samples 9 --repeat 32 --threads 8
 .\build\release\spmv_bench.exe --matrix data/arc130.mtx --repeat 1000
 ```
 
 在 Linux 下可用 `./build/release/spmv_bench`。CMake 3.16 至 3.19 可在构建目录内运行 `ctest --output-on-failure`。用 `--help` 查看参数，用 `--csv` 输出每批数据。单独运行可执行文件时，CPU 分配由操作系统决定。
+
+## 并行实现与正确性
+
+省略 `--threads` 时运行原始串行核。指定 `--threads P` 时运行 [OpenMP 核](src/spmv_omp.c)，P 取 1 至 256。单线程 OpenMP 同样进入并行区，因此可用它观察运行库开销。
+
+每次调用用 `schedule(static)` 把外层循环的行分给线程。线程只读 CSR 数组及 x，每行的局部和只由一个线程计算，并覆盖写入对应的 `y[i]`。这样保留了行内求和顺序，也无需对输出加锁。函数返回前所有线程均已同步。
+
+程序关闭动态调整线程数，每次检查实际参与的线程数。若运行库限制导致人数不足，程序返回错误并停止采集。每个 OpenMP 配置完成测量后，逐行检查结果是否与原始 FP32 串行核相等，并独立对照 FP64 结果。
+
+[并行测试](test/test_openmp.c) 覆盖非方阵、空行、不等长行、行数小于线程数、行数不能整除线程数以及重复覆盖输出。CTest 还检查了单线程 OpenMP、上游样例、非法参数与受限线程数。
 
 ## 输入和测试
 
@@ -45,20 +83,23 @@ ctest --test-dir build/release --output-on-failure
 
 ## 测量口径
 
-| 参数 | V1.0 设置 |
+| 参数 | V1.1 设置 |
 | --- | --- |
 | 方阵阶数 N | 4,096、65,536、262,144 |
 | 每行非零元数量 K | 4、16、64 |
 | 输入 | 种子 2026，`nnz = N × K`，稀疏度为 `1 − K / N` |
 | 数据类型 | 数值与向量使用 FP32，行指针和列索引在本机均为 32 位整数 |
 | 计时 | Windows 使用 QueryPerformanceCounter，Linux 使用 CLOCK_MONOTONIC |
-| 采样 | 每组先预热 5 次，再采样 9 批。每批调用 `max(1, floor(2^25 / nnz))` 次 |
+| 采样 | 每轮每配置先预热 5 次，再采样 9 批。每批调用 `max(1, floor(2^25 / nnz))` 次 |
 
-计时区间仅包含连续的 `spmv_csr` 调用及循环开销。数据读取、生成、内存分配、参考计算和文件输出都在计时区间外。所有轮次使用同一个非恒定向量 x，直接覆盖 y。
+对照实验按输入分别运行三轮，依次使用正序、逆序和轮换顺序，让串行对照分别出现在首位、末位和中间。每个配置共 27 批。单独运行串行脚本时保留 V1.0 的一轮 9 批。每轮每配置独立启动进程，固定种子重新生成相同输入。
 
-1. 单批的平均单次耗时为 `elapsed_ms / repeat`。对九批取中位数得到 `median_ms`。
-2. `mad_ms` 为九个单次耗时与中位数之差的绝对值的中位数。保留所有批次。
+计时包括连续乘法调用和循环开销。OpenMP 还计入每次进入并行区、核对线程数、同步和离开并行区的开销。读取、生成、分配、校验和文件输出都在计时区间外。所有轮次使用相同的非恒定向量 x，直接覆盖 y。
+
+1. 单批的平均单次耗时为 `elapsed_ms / repeat`。对全部批次取中位数得到 `median_ms`。
+2. `mad_ms` 为各批单次耗时与中位数之差的绝对值的中位数。保留所有批次。
 3. 每条存储记录按一次乘法和一次加法计，`GFLOP/s = 2 × nnz / (median_ms × 10^6)`。
-4. 每组完成后，使用双精度累加得到各行参考值。允许误差为 `1e-6 + 1e-5 × Σ|aᵢⱼ xⱼ|`。非有限结果或任一行超差会使程序失败。原始表中的 `max_abs_error` 和 `checksum` 为该矩阵最终输出的校验信息，同一组的各行共享这两个值。
+4. `speedup = 本次实测的串行中位耗时 / 本配置中位耗时`，两者使用相同 N 和 K，各取三轮共 27 批的中位数。串行对照的加速比为 1。并行效率 `efficiency = speedup / threads`，表中以小数保存。
+5. 每轮每配置采样后，使用双精度累加得到各行参考值。允许误差为 `1e-6 + 1e-5 × Σ|aᵢⱼ xⱼ|`。非有限结果或任一行超差会使程序失败。原始表中的 `max_abs_error` 和 `checksum` 为该进程最终输出的校验信息，同一进程的九批共享这两个值。
 
 上游的 [Makefile](Makefile)、[原版命令说明](https://github.com/eliazonta/SpMV/blob/97094d80f0956ac43f2232784e06a6e225a503af/README.md) 和 CUDA 源码保留供对照。课程实验使用上面的 CMake 入口，在 CPU 上独立运行。
