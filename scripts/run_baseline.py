@@ -89,26 +89,35 @@ def metadata():
     sources = ("CMakeLists.txt", "src/sequential.c", "src/csr_input.c", "src/benchmark.c",
                "include/sequential.h", "include/csr_input.h", "scripts/run_baseline.py",
                "test/test_kernel.c", "test/test_input.c", "test/test_openmp.c",
-               "src/spmv_omp.c", "include/spmv_omp.h", "scripts/run_openmp.py")
+               "src/spmv_omp.c", "include/spmv_omp.h", "scripts/run_openmp.py",
+               "src/spmv_balance.c", "include/spmv_balance.h", "test/test_balance.c",
+               "scripts/run_balance.py")
     hashes = {s: hashlib.sha256((ROOT / s).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
               for s in sources}
     versions = {name: subprocess.check_output([path, "--version"], text=True).splitlines()[0]
                 for name, path in (("gcc", compiler), ("cmake", "cmake"), ("ninja", "ninja"))}
-    return {"version": "V1.1", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    return {"version": "V1.2", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             **machine(), "python": platform.python_version(), **versions,
             "compiler_flags": flags("sequential.c"), "openmp_flags": flags("spmv_omp.c"),
+            "balance_flags": flags("spmv_balance.c"),
             "precision": "FP32",
             "timer": "QueryPerformanceCounter" if os.name == "nt" else "CLOCK_MONOTONIC",
             "source_sha256_lf": hashes}
 
 
-def measure(exe, size, width, threads=None):
+def measure(exe, size, width, threads=None, *, pattern="uniform", schedule=None, chunk=None):
     repeat = max(1, ENTRIES_PER_SAMPLE // (size * width))
     args = [str(exe), "--size", str(size), "--per-row", str(width), "--seed", str(SEED),
             "--warmup", str(WARMUP), "--samples", str(SAMPLES), "--repeat", str(repeat), "--csv"]
     kernel = "serial" if threads is None else "openmp"
+    args.extend(["--pattern", pattern])
     if threads is not None:
         args.extend(["--threads", str(threads)])
+    if schedule is not None:
+        args.extend(["--schedule", schedule])
+    if chunk is not None:
+        args.extend(["--chunk", str(chunk)])
+    expected = schedule or ("serial" if threads is None else "static")
     rows = list(csv.DictReader(subprocess.check_output(args, text=True).splitlines()))
     if len(rows) != SAMPLES:
         raise ValueError("Incomplete sample set")
@@ -118,6 +127,8 @@ def measure(exe, size, width, threads=None):
             raise ValueError(f"Unexpected benchmark configuration: {actual}")
         if row["kernel"] != kernel or int(row["threads"]) != (threads or 1):
             raise ValueError("Unexpected kernel or team size")
+        if row["pattern"] != pattern or row["schedule"] != expected:
+            raise ValueError("Unexpected matrix pattern or schedule")
         elapsed = float(row["elapsed_ms"])
         if not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("Invalid sample duration")
@@ -138,7 +149,8 @@ def summarize(rows):
                    median_ms=f"{center:.12f}", mad_ms=f"{mad:.12f}",
                    gflops=f"{2*size*width/(center*1e6):.6f}",
                    max_abs_error=rows[0]["max_abs_error"], checksum=rows[0]["checksum"])
-    print(f"{first['kernel']:6s} p={summary['threads']:2d} N={size:6d} K={width:2d} median={center:10.6f} ms  "
+    print(f"{first['pattern']:9s} {first['schedule']:7s} p={summary['threads']:2d} "
+          f"N={size:6d} K={width:2d} median={center:10.6f} ms  "
           f"MAD={mad:.6f} ms  {summary['gflops']} GFLOP/s", flush=True)
     return summary
 

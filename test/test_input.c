@@ -49,6 +49,63 @@ static void test_generator(void)
     csr_free(&a);
 }
 
+static bool same_row(const CsrMatrix *a, int i, const CsrMatrix *b, int j)
+{
+    int left = a->row_ptr[i], right = b->row_ptr[j];
+    int width = a->row_ptr[i + 1] - left;
+    if (width != b->row_ptr[j + 1] - right) return false;
+    for (int k = 0; k < width; ++k) {
+        if (a->col_ind[left + k] != b->col_ind[right + k] ||
+            a->values[left + k] != b->values[right + k]) return false;
+    }
+    return true;
+}
+
+static void test_patterns(void)
+{
+    enum { ROWS = 64, COLS = 100, K = 16 };
+    CsrMatrix uniform = {0}, clustered = {0}, shuffled = {0}, copy = {0};
+    CHECK(csr_generate(&uniform, ROWS, COLS, K, 2026));
+    CHECK(csr_generate_pattern(&copy, ROWS, COLS, K, 2026, CSR_UNIFORM));
+    for (int r = 0; r < ROWS; ++r) CHECK(same_row(&uniform, r, &copy, r));
+    csr_free(&copy);
+    csr_free(&uniform);
+
+    CHECK(csr_generate_pattern(&clustered, ROWS, COLS, K, 2026, CSR_CLUSTERED));
+    CHECK(csr_generate_pattern(&shuffled, ROWS, COLS, K, 2026, CSR_SHUFFLED));
+    CHECK(csr_generate_pattern(&copy, ROWS, COLS, K, 2026, CSR_SHUFFLED));
+    CHECK(clustered.nnz == ROWS * K && shuffled.nnz == ROWS * K);
+    CHECK(clustered.row_ptr[ROWS] == clustered.nnz && shuffled.row_ptr[ROWS] == shuffled.nnz);
+
+    bool used[ROWS] = {false}, moved_long_row = false;
+    for (int r = 0; r < ROWS; ++r) {
+        int width = clustered.row_ptr[r + 1] - clustered.row_ptr[r];
+        CHECK(width == (r < ROWS / 8 ? 100 : 4));
+        CHECK(same_row(&shuffled, r, &copy, r));
+        if (r >= ROWS / 8 && shuffled.row_ptr[r + 1] - shuffled.row_ptr[r] == 100)
+            moved_long_row = true;
+        /* Match whole rows exactly once, including their FP32 values. */
+        int j = 0;
+        while (j < ROWS && (used[j] || !same_row(&clustered, r, &shuffled, j))) ++j;
+        CHECK(j < ROWS);
+        used[j] = true;
+    }
+    CHECK(moved_long_row);
+    csr_free(&copy);
+    csr_free(&shuffled);
+    csr_free(&clustered);
+
+    CHECK(csr_generate_pattern(&copy, 8, 1, 0, 0, CSR_SHUFFLED));
+    CHECK(copy.nnz == 0 && copy.row_ptr[8] == 0);
+    csr_free(&copy);
+    CHECK(!csr_generate_pattern(&copy, 7, 25, 4, 0, CSR_CLUSTERED));
+    CHECK(!csr_generate_pattern(&copy, 8, 25, 3, 0, CSR_SHUFFLED));
+    CHECK(!csr_generate_pattern(&copy, 8, 24, 4, 0, CSR_CLUSTERED));
+    CHECK(!csr_generate_pattern(&copy, 8, 25, 4, 0, (CsrPattern)99));
+    CHECK(!csr_generate_pattern(&copy, CSR_MAX_DIM, 100, 16, 0, CSR_SHUFFLED));
+    CHECK(!copy.row_ptr && !copy.col_ind && !copy.values);
+}
+
 static bool load_text(CsrMatrix *a, const char *text)
 {
     const char *path = "labjz_csr_input_fixture.tmp";
@@ -92,6 +149,7 @@ static void test_loader(void)
 int main(void)
 {
     test_generator();
+    test_patterns();
     test_loader();
     puts("CSR input tests passed");
     return EXIT_SUCCESS;

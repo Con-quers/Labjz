@@ -4,7 +4,7 @@
 
 #include "csr_input.h"
 #include "sequential.h"
-#include "spmv_omp.h"
+#include "spmv_balance.h"
 
 #include <errno.h>
 #include <math.h>
@@ -19,10 +19,17 @@
 #include <time.h>
 #endif
 
+enum { MAX_TEAM = 256, PLAN_TRIALS = 1024 };
+static const char *const patterns[] = {"uniform", "clustered", "shuffled"};
+static const char *const schedules[] = {"static", "dynamic", "nnz"};
+
 typedef struct {
     const char *path;
     int size, per_row, warmup, samples, repeat;
     int threads; /* zero selects the original serial kernel */
+    int chunk;
+    CsrPattern pattern;
+    SpmvSchedule schedule;
     uint32_t seed;
     bool csv;
 } Options;
@@ -30,15 +37,19 @@ typedef struct {
 static void usage(FILE *out) {
     fprintf(out,
         "Usage: spmv_bench [--matrix FILE | --size N --per-row K --seed S]\n"
-        "                  [--warmup W] [--samples M] [--repeat R] [--threads P] [--csv]\n"
+        "                  [--pattern uniform|clustered|shuffled]\n"
+        "                  [--threads P [--schedule static|dynamic|nnz] [--chunk C]]\n"
+        "                  [--warmup W] [--samples M] [--repeat R] [--csv]\n"
         "Defaults: N=65536 K=16 S=2026 W=5 M=9 R=10\n"
         "Input file: rows cols entries, followed by 1-based row column value triples.\n"
         "Default: original serial kernel. --threads P uses OpenMP, including P=1.\n"
-        "P must be 1..256. Each sample times R calls with fixed x.\n");
+        "P must be 1..256. Default schedule is static. Dynamic chunk defaults to 128 rows.\n"
+        "For clustered/shuffled: N divisible by 8, K divisible by 4, 25*K/4 <= N.\n"
+        "K is the average entries per row. Each sample times R calls with fixed x.\n");
 }
 
 static bool parse_options(int argc, char **argv, Options *opt) {
-    bool generated = false;
+    bool generated = false, has_schedule = false, has_pattern = false;
     for (int i = 1; i < argc; ++i) {
         const char *key = argv[i];
         if (!strcmp(key, "--csv")) {
@@ -47,6 +58,24 @@ static bool parse_options(int argc, char **argv, Options *opt) {
         }
         if (++i == argc) return false;
         const char *s = argv[i];
+        if (!strcmp(key, "--pattern")) {
+            if (has_pattern) return false;
+            has_pattern = generated = true;
+            if (!strcmp(s, "uniform")) opt->pattern = CSR_UNIFORM;
+            else if (!strcmp(s, "clustered")) opt->pattern = CSR_CLUSTERED;
+            else if (!strcmp(s, "shuffled")) opt->pattern = CSR_SHUFFLED;
+            else return false;
+            continue;
+        }
+        if (!strcmp(key, "--schedule")) {
+            if (has_schedule) return false;
+            has_schedule = true;
+            if (!strcmp(s, "static")) opt->schedule = SPMV_STATIC;
+            else if (!strcmp(s, "dynamic")) opt->schedule = SPMV_DYNAMIC;
+            else if (!strcmp(s, "nnz")) opt->schedule = SPMV_NNZ;
+            else return false;
+            continue;
+        }
         if (!strcmp(key, "--matrix")) {
             if (opt->path || !*s) return false;
             opt->path = s;
@@ -66,7 +95,9 @@ static bool parse_options(int argc, char **argv, Options *opt) {
         } else if (!strcmp(key, "--seed")) {
             opt->seed = (uint32_t)value;
             generated = true;
-        } else if (!strcmp(key, "--threads") && !opt->threads && value > 0 && value <= 256) {
+        } else if (!strcmp(key, "--chunk") && !opt->chunk && value > 0 && value <= CSR_MAX_DIM) {
+            opt->chunk = (int)value;
+        } else if (!strcmp(key, "--threads") && !opt->threads && value > 0 && value <= MAX_TEAM) {
             opt->threads = (int)value;
         } else if (!strcmp(key, "--warmup") && value <= 1000000) {
             opt->warmup = (int)value;
@@ -78,7 +109,12 @@ static bool parse_options(int argc, char **argv, Options *opt) {
             return false;
         }
     }
+    if (has_schedule && !opt->threads) return false;
+    if (opt->chunk && opt->schedule != SPMV_DYNAMIC) return false;
+    if (!opt->chunk && opt->schedule == SPMV_DYNAMIC) opt->chunk = 128;
     if (opt->path) return !generated;
+    if (opt->pattern != CSR_UNIFORM && (opt->size % 8 || opt->per_row % 4 ||
+        (int64_t)opt->per_row * 25 > (int64_t)opt->size * 4)) return false;
     return opt->per_row <= opt->size &&
            (int64_t)opt->size * opt->per_row <= CSR_MAX_NNZ;
 }
@@ -141,13 +177,15 @@ static bool compare_serial(const CsrMatrix *a, const float *x, const float *y) {
     return true;
 }
 
-static bool run_batch(const CsrMatrix *a, const float *x, float *y, int threads, int count) {
+static bool run_batch(const CsrMatrix *a, const float *x, float *y,
+                      const Options *opt, const int *cuts, int count) {
+    int threads = opt->threads;
     if (!threads) {
         for (int i = 0; i < count; ++i)
             spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
     } else {
         for (int i = 0; i < count; ++i) {
-            int team = spmv_csr_omp(a->row_ptr, a->col_ind, a->values, a->rows, x, y, threads);
+            int team = spmv_balanced(a, x, y, threads, opt->schedule, opt->chunk, cuts, NULL);
             if (team != threads) {
                 fprintf(stderr, "Requested %d threads, OpenMP supplied %d. Check OMP_THREAD_LIMIT.\n",
                         threads, team);
@@ -165,6 +203,8 @@ static int compare_double(const void *a, const void *b) {
 
 static bool benchmark(const CsrMatrix *a, const Options *opt) {
     bool ok = false;
+    int cuts[MAX_TEAM + 1], work[MAX_TEAM];
+    double partition_us = 0.0;
     float *x = malloc((size_t)a->cols * sizeof *x);
     float *y = malloc((size_t)a->rows * sizeof *y);
     double *times = malloc((size_t)opt->samples * sizeof *times);
@@ -180,11 +220,19 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
     }
     for (int i = 0; i < a->rows; ++i) y[i] = NAN;
     if (opt->threads) omp_set_dynamic(0);
-    if (!run_batch(a, x, y, opt->threads, opt->warmup)) goto cleanup;
+    if (opt->schedule == SPMV_NNZ) {
+        /* Estimate setup separately, then reuse the last plan in every call. */
+        double start = now();
+        for (int i = 0; i < PLAN_TRIALS; ++i)
+            if (!spmv_make_cuts(a->row_ptr, a->rows, opt->threads, cuts)) goto cleanup;
+        partition_us = (now() - start) * 1e6 / PLAN_TRIALS;
+        if (!isfinite(partition_us) || partition_us < 0) goto cleanup;
+    }
+    if (!run_batch(a, x, y, opt, cuts, opt->warmup)) goto cleanup;
 
     for (int s = 0; s < opt->samples; ++s) {
         double start = now();
-        if (!run_batch(a, x, y, opt->threads, opt->repeat)) goto cleanup;
+        if (!run_batch(a, x, y, opt, cuts, opt->repeat)) goto cleanup;
         double elapsed = now() - start;
         if (!isfinite(elapsed) || elapsed <= 0.0) {
             fputs("Invalid timer reading. Increase --repeat for tiny inputs.\n", stderr);
@@ -198,12 +246,36 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
     if (opt->threads && !compare_serial(a, x, y)) goto cleanup;
     const char *kernel = opt->threads ? "openmp" : "serial";
     int team = opt->threads ? opt->threads : 1;
+    const char *schedule = opt->threads ? schedules[opt->schedule] : "serial";
+    const char *pattern = opt->path ? "file" : patterns[opt->pattern];
+    /* A separate untimed invocation observes the per-worker loads. Dynamic
+       assignment varies between calls, so these counts describe only this probe. */
+    if (opt->threads) {
+        int used = spmv_balanced(a, x, y, team, opt->schedule, opt->chunk, cuts, work);
+        if (used != team || !compare_serial(a, x, y)) {
+            fputs("Worker load probe failed.\n", stderr);
+            goto cleanup;
+        }
+    } else {
+        work[0] = a->nnz;
+    }
+    int64_t total = 0;
+    for (int t = 0; t < team; ++t) total += work[t];
+    if (total != a->nnz) {
+        fputs("Worker loads do not sum to nnz.\n", stderr);
+        goto cleanup;
+    }
     if (opt->csv) {
-        puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum,kernel,threads");
-        for (int i = 0; i < opt->samples; ++i)
-            printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g,%s,%d\n",
+        puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum,kernel,threads,"
+             "pattern,schedule,chunk,partition_us,probe_nnz");
+        for (int i = 0; i < opt->samples; ++i) {
+            printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g,%s,%d,%s,%s,%d,%.9f,",
                    a->rows, a->cols, a->nnz, opt->warmup, opt->repeat, i + 1,
-                   times[i], max_error, checksum, kernel, team);
+                   times[i], max_error, checksum, kernel, team, pattern, schedule, opt->chunk,
+                   partition_us);
+            for (int t = 0; t < team; ++t) printf("%s%d", t ? "|" : "", work[t]);
+            putchar('\n');
+        }
     } else {
         qsort(times, (size_t)opt->samples, sizeof *times, compare_double);
         double median = 0.5 * (times[(opt->samples - 1) / 2] +
@@ -211,7 +283,12 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
         printf("%s CSR FP32 | threads=%d | %d x %d | nnz=%d\n",
                opt->threads ? "OpenMP" : "Serial", team, a->rows, a->cols, a->nnz);
         if (opt->path) printf("File: %s\n", opt->path);
-        else printf("Generated: per_row=%d seed=%lu\n", opt->per_row, (unsigned long)opt->seed);
+        else printf("Generated: pattern=%s mean_per_row=%d seed=%lu\n",
+                    pattern, opt->per_row, (unsigned long)opt->seed);
+        printf("Schedule=%s | chunk=%d | partition=%.4f us\n", schedule, opt->chunk, partition_us);
+        printf("Untimed worker nnz:");
+        for (int t = 0; t < team; ++t) printf(" %d", work[t]);
+        putchar('\n');
         printf("Warmup=%d samples=%d repeat=%d\n", opt->warmup, opt->samples, opt->repeat);
         printf("Median: %.9f ms/call | %.4f GFLOP/s\n", median, 2.0 * a->nnz / (median * 1e6));
         printf("Validation: PASS | max_abs_error=%.6g | checksum=%.17g\n", max_error, checksum);
@@ -244,7 +321,7 @@ int main(int argc, char **argv) {
 #endif
     CsrMatrix a = {0};
     bool loaded = opt.path ? csr_load(&a, opt.path) :
-        csr_generate(&a, opt.size, opt.size, opt.per_row, opt.seed);
+        csr_generate_pattern(&a, opt.size, opt.size, opt.per_row, opt.seed, opt.pattern);
     if (!loaded) {
         fputs("Cannot load or generate CSR input. Check format, dimensions and memory.\n", stderr);
         return 1;

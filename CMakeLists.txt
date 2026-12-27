@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Labjz VERSION 1.1 LANGUAGES C)
+project(Labjz VERSION 1.2 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,7 +19,7 @@ if(UNIX)
 endif()
 
 find_package(OpenMP REQUIRED COMPONENTS C)
-add_library(csr_openmp STATIC src/spmv_omp.c)
+add_library(csr_openmp STATIC src/spmv_omp.c src/spmv_balance.c)
 target_include_directories(csr_openmp PUBLIC include)
 target_link_libraries(csr_openmp PUBLIC OpenMP::OpenMP_C)
 
@@ -63,4 +63,30 @@ if(BUILD_TESTING)
     add_test(NAME limited_team COMMAND spmv_bench --threads 4 --size 256 --csv)
     set_tests_properties(limited_team PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
     set_tests_properties(invalid_threads excessive_threads limited_team PROPERTIES WILL_FAIL TRUE)
+
+    add_executable(test_balance test/test_balance.c)
+    target_link_libraries(test_balance PRIVATE csr csr_openmp)
+    add_test(NAME balance_kernels COMMAND test_balance)
+    add_test(NAME dynamic_clustered COMMAND spmv_bench --threads 4 --schedule dynamic
+        --chunk 7 --pattern clustered --size 512 --per-row 16 --csv)
+    set_tests_properties(dynamic_clustered PROPERTIES PASS_REGULAR_EXPRESSION ",clustered,dynamic,7,")
+    add_test(NAME nnz_shuffled COMMAND spmv_bench --threads 4 --schedule nnz
+        --pattern shuffled --size 1024 --per-row 64 --csv)
+    set_tests_properties(nnz_shuffled PROPERTIES PASS_REGULAR_EXPRESSION ",shuffled,nnz,0,")
+    add_test(NAME nnz_empty COMMAND spmv_bench --threads 4 --schedule nnz --size 3 --per-row 0)
+    foreach(policy IN ITEMS nnz dynamic)
+        add_test(NAME file_${policy} COMMAND spmv_bench --threads 4 --schedule ${policy}
+            --matrix "${CMAKE_CURRENT_SOURCE_DIR}/data/cavity02.mtx")
+    endforeach()
+    add_test(NAME nnz_limited_team COMMAND spmv_bench --threads 4 --schedule nnz --size 128)
+    set_tests_properties(nnz_limited_team PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
+    add_test(NAME bad_schedule COMMAND spmv_bench --threads 4 --schedule random)
+    add_test(NAME no_team COMMAND spmv_bench --schedule nnz)
+    add_test(NAME bad_pattern COMMAND spmv_bench --pattern clustered --size 512 --per-row 3)
+    add_test(NAME file_pattern COMMAND spmv_bench --pattern shuffled
+        --matrix "${CMAKE_CURRENT_SOURCE_DIR}/data/arc130.mtx")
+    add_test(NAME bad_chunk COMMAND spmv_bench --threads 4 --schedule dynamic --chunk 0)
+    add_test(NAME unused_chunk COMMAND spmv_bench --threads 4 --schedule nnz --chunk 16)
+    set_tests_properties(nnz_limited_team bad_schedule no_team bad_pattern file_pattern
+        bad_chunk unused_chunk PROPERTIES WILL_FAIL TRUE)
 endif()

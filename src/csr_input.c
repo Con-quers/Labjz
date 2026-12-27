@@ -65,23 +65,66 @@ static int compare_index(const void *a, const void *b)
 
 bool csr_generate(CsrMatrix *out, int rows, int cols, int per_row, uint32_t seed)
 {
+    return csr_generate_pattern(out, rows, cols, per_row, seed, CSR_UNIFORM);
+}
+
+/* Map each original row to its output slot without duplicating the CSR data. */
+static int *shuffled_rows(int rows, uint32_t seed)
+{
+    int *dest = malloc((size_t)rows * sizeof *dest);
+    if (!dest) return NULL;
+    for (int r = 0; r < rows; ++r) dest[r] = r;
+    for (int r = rows - 1; r > 0; --r) {
+        int pick = draw_index(&seed, (uint32_t)(r + 1));
+        int tmp = dest[r];
+        dest[r] = dest[pick];
+        dest[pick] = tmp;
+    }
+    return dest;
+}
+
+bool csr_generate_pattern(CsrMatrix *out, int rows, int cols, int per_row,
+                          uint32_t seed, CsrPattern pattern)
+{
     if (!out || rows <= 0 || cols <= 0 || per_row < 0 || per_row > cols ||
         per_row > CSR_MAX_NNZ / rows || (size_t)cols > SIZE_MAX / sizeof(int))
+        return false;
+    if (pattern != CSR_UNIFORM && pattern != CSR_CLUSTERED && pattern != CSR_SHUFFLED)
+        return false;
+    if (pattern != CSR_UNIFORM && (rows % 8 || per_row % 4 || per_row / 4 > cols / 25))
         return false;
     if (!allocate_matrix(out, rows, cols, rows * per_row)) return false;
     if (!per_row) return true;
 
+    /* A separate RNG stream changes only row placement. Both nonuniform
+       patterns generate the same columns and values in the same order. */
+    int *dest = NULL;
+    if (pattern == CSR_SHUFFLED)
+        dest = shuffled_rows(rows, seed ^ UINT32_C(0x5a17c9e3));
     int *pool = malloc((size_t)cols * sizeof(int));
-    if (!pool) {
+    if (!pool || (pattern == CSR_SHUFFLED && !dest)) {
+        free(dest);
+        free(pool);
         csr_free(out);
         return false;
     }
     for (int c = 0; c < cols; ++c) pool[c] = c;
 
     for (int r = 0; r < rows; ++r) {
-        int start = r * per_row;
+        int target = dest ? dest[r] : r;
+        int width = per_row;
+        if (pattern != CSR_UNIFORM)
+            width = (r < rows / 8 ? 25 : 1) * (per_row / 4);
+        out->row_ptr[target + 1] = width;
+    }
+    for (int r = 0; r < rows; ++r) out->row_ptr[r + 1] += out->row_ptr[r];
+
+    for (int r = 0; r < rows; ++r) {
+        int target = dest ? dest[r] : r;
+        int start = out->row_ptr[target];
+        int width = out->row_ptr[target + 1] - start;
         /* Partial Fisher-Yates: pool remains a full permutation for the next row. */
-        for (int j = 0; j < per_row; ++j) {
+        for (int j = 0; j < width; ++j) {
             int pick = j + draw_index(&seed, (uint32_t)(cols - j));
             int chosen = pool[pick];
             pool[pick] = pool[j];
@@ -92,9 +135,9 @@ bool csr_generate(CsrMatrix *out, int rows, int cols, int per_row, uint32_t seed
             float value = (float)(1u + (bits & 1023u)) / 1024.0f;
             out->values[start + j] = (bits >> 31) ? -value : value;
         }
-        qsort(out->col_ind + start, (size_t)per_row, sizeof(int), compare_index);
-        out->row_ptr[r + 1] = start + per_row;
+        qsort(out->col_ind + start, (size_t)width, sizeof(int), compare_index);
     }
+    free(dest);
     free(pool);
     return true;
 }
