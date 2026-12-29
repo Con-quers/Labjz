@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Labjz VERSION 1.2 LANGUAGES C)
+project(Labjz VERSION 1.3 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,7 +19,7 @@ if(UNIX)
 endif()
 
 find_package(OpenMP REQUIRED COMPONENTS C)
-add_library(csr_openmp STATIC src/spmv_omp.c src/spmv_balance.c)
+add_library(csr_openmp STATIC src/spmv_omp.c src/spmv_balance.c src/spmv_simd.c)
 target_include_directories(csr_openmp PUBLIC include)
 target_link_libraries(csr_openmp PUBLIC OpenMP::OpenMP_C)
 
@@ -89,4 +89,29 @@ if(BUILD_TESTING)
     add_test(NAME unused_chunk COMMAND spmv_bench --threads 4 --schedule nnz --chunk 16)
     set_tests_properties(nnz_limited_team bad_schedule no_team bad_pattern file_pattern
         bad_chunk unused_chunk PROPERTIES WILL_FAIL TRUE)
+
+    add_executable(test_simd test/test_simd.c)
+    target_link_libraries(test_simd PRIVATE csr csr_openmp)
+    add_test(NAME simd_kernels COMMAND test_simd)
+    foreach(variant IN ITEMS scalar32 scalar16 avx2_32 avx2_16)
+        add_test(NAME variant_${variant} COMMAND spmv_bench --size 1024 --per-row 23
+            --variant ${variant} --threads 4 --csv)
+        set_tests_properties(variant_${variant} PROPERTIES PASS_REGULAR_EXPRESSION ",${variant},")
+    endforeach()
+    add_test(NAME packed_file COMMAND spmv_bench --variant avx2_16 --threads 4
+        --matrix "${CMAKE_CURRENT_SOURCE_DIR}/data/arc130.mtx")
+    add_test(NAME vector_shuffled COMMAND spmv_bench --variant avx2_32 --threads 4
+        --pattern shuffled --size 1024 --per-row 16)
+    set_tests_properties(variant_avx2_32 variant_avx2_16 packed_file vector_shuffled
+        PROPERTIES SKIP_REGULAR_EXPRESSION "AVX2 is not supported")
+    add_test(NAME packed_empty COMMAND spmv_bench --threads 4 --size 3 --per-row 0 --variant scalar16)
+    add_test(NAME packed_limit COMMAND spmv_bench --threads 4 --variant scalar16 --size 65536 --per-row 4)
+    add_test(NAME packed_too_wide COMMAND spmv_bench --threads 4 --variant scalar16 --size 65537)
+    add_test(NAME invalid_variant COMMAND spmv_bench --threads 2 --variant bad)
+    add_test(NAME variant_no_team COMMAND spmv_bench --variant scalar32)
+    add_test(NAME variant_dynamic COMMAND spmv_bench --threads 4 --variant scalar16 --schedule dynamic)
+    add_test(NAME variant_limited COMMAND spmv_bench --threads 4 --variant scalar16 --size 256)
+    set_tests_properties(variant_limited PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
+    set_tests_properties(packed_too_wide invalid_variant variant_no_team variant_dynamic
+        variant_limited PROPERTIES WILL_FAIL TRUE)
 endif()

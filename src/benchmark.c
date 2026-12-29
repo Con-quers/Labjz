@@ -5,6 +5,7 @@
 #include "csr_input.h"
 #include "sequential.h"
 #include "spmv_balance.h"
+#include "spmv_simd.h"
 
 #include <errno.h>
 #include <math.h>
@@ -25,6 +26,8 @@ static const char *const schedules[] = {"static", "dynamic", "nnz"};
 
 typedef struct {
     const char *path;
+    const char *variant; /* NULL preserves the scheduling experiment. */
+    bool avx2, compact;
     int size, per_row, warmup, samples, repeat;
     int threads; /* zero selects the original serial kernel */
     int chunk;
@@ -39,11 +42,14 @@ static void usage(FILE *out) {
         "Usage: spmv_bench [--matrix FILE | --size N --per-row K --seed S]\n"
         "                  [--pattern uniform|clustered|shuffled]\n"
         "                  [--threads P [--schedule static|dynamic|nnz] [--chunk C]]\n"
+        "                  [--variant scalar32|avx2_32|scalar16|avx2_16]\n"
         "                  [--warmup W] [--samples M] [--repeat R] [--csv]\n"
         "Defaults: N=65536 K=16 S=2026 W=5 M=9 R=10\n"
         "Input file: rows cols entries, followed by 1-based row column value triples.\n"
         "Default: original serial kernel. --threads P uses OpenMP, including P=1.\n"
         "P must be 1..256. Default schedule is static. Dynamic chunk defaults to 128 rows.\n"
+        "Variants require --threads and static scheduling. 16-bit indices need cols <= 65536.\n"
+        "Use --has-avx2 to check runtime support. AVX2 is never silently emulated.\n"
         "For clustered/shuffled: N divisible by 8, K divisible by 4, 25*K/4 <= N.\n"
         "K is the average entries per row. Each sample times R calls with fixed x.\n");
 }
@@ -74,6 +80,14 @@ static bool parse_options(int argc, char **argv, Options *opt) {
             else if (!strcmp(s, "dynamic")) opt->schedule = SPMV_DYNAMIC;
             else if (!strcmp(s, "nnz")) opt->schedule = SPMV_NNZ;
             else return false;
+            continue;
+        }
+        if (!strcmp(key, "--variant")) {
+            if (opt->variant) return false;
+            opt->variant = s;
+            opt->avx2 = !strcmp(s, "avx2_32") || !strcmp(s, "avx2_16");
+            opt->compact = !strcmp(s, "scalar16") || !strcmp(s, "avx2_16");
+            if (!opt->avx2 && !opt->compact && strcmp(s, "scalar32")) return false;
             continue;
         }
         if (!strcmp(key, "--matrix")) {
@@ -110,9 +124,11 @@ static bool parse_options(int argc, char **argv, Options *opt) {
         }
     }
     if (has_schedule && !opt->threads) return false;
+    if (opt->variant && (!opt->threads || opt->schedule != SPMV_STATIC)) return false;
     if (opt->chunk && opt->schedule != SPMV_DYNAMIC) return false;
     if (!opt->chunk && opt->schedule == SPMV_DYNAMIC) opt->chunk = 128;
     if (opt->path) return !generated;
+    if (opt->compact && opt->size > 65536) return false;
     if (opt->pattern != CSR_UNIFORM && (opt->size % 8 || opt->per_row % 4 ||
         (int64_t)opt->per_row * 25 > (int64_t)opt->size * 4)) return false;
     return opt->per_row <= opt->size &&
@@ -158,7 +174,8 @@ static bool verify(const CsrMatrix *a, const float *x, const float *y,
     return true;
 }
 
-static bool compare_serial(const CsrMatrix *a, const float *x, const float *y) {
+static bool compare_serial(const CsrMatrix *a, const float *x, const float *y,
+                           bool reordered, double *max_delta) {
     float *expected = malloc((size_t)a->rows * sizeof *expected);
     if (!expected) {
         fputs("Could not allocate serial reference.\n", stderr);
@@ -166,26 +183,36 @@ static bool compare_serial(const CsrMatrix *a, const float *x, const float *y) {
     }
     spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, expected);
     for (int i = 0; i < a->rows; ++i) {
-        if (y[i] != expected[i]) {
-            fprintf(stderr, "Row %d differs: OpenMP=%.9g serial=%.9g\n",
-                    i, (double)y[i], (double)expected[i]);
-            free(expected);
-            return false;
+        double delta = fabs((double)y[i] - expected[i]);
+        if (delta > *max_delta) *max_delta = delta;
+        if (y[i] == expected[i]) continue;
+        /* Two independently rounded sums, each allowed one FP64 error budget. */
+        if (reordered && isfinite(expected[i]) && isfinite(y[i])) {
+            double scale = 0.0;
+            for (int j = a->row_ptr[i]; j < a->row_ptr[i + 1]; ++j)
+                scale += fabs((double)a->values[j] * x[a->col_ind[j]]);
+            if (delta <= 2.0 * (1e-6 + 1e-5 * scale)) continue;
         }
+        fprintf(stderr, "Row %d differs: OpenMP=%.9g serial=%.9g\n",
+                i, (double)y[i], (double)expected[i]);
+        free(expected);
+        return false;
     }
     free(expected);
     return true;
 }
 
 static bool run_batch(const CsrMatrix *a, const float *x, float *y,
-                      const Options *opt, const int *cuts, int count) {
+                      const Options *opt, const int *cuts, const uint16_t *packed, int count) {
     int threads = opt->threads;
     if (!threads) {
         for (int i = 0; i < count; ++i)
             spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
     } else {
         for (int i = 0; i < count; ++i) {
-            int team = spmv_balanced(a, x, y, threads, opt->schedule, opt->chunk, cuts, NULL);
+            int team = opt->variant
+                ? spmv_simd(a, x, y, threads, opt->avx2, packed)
+                : spmv_balanced(a, x, y, threads, opt->schedule, opt->chunk, cuts, NULL);
             if (team != threads) {
                 fprintf(stderr, "Requested %d threads, OpenMP supplied %d. Check OMP_THREAD_LIMIT.\n",
                         threads, team);
@@ -205,6 +232,8 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
     bool ok = false;
     int cuts[MAX_TEAM + 1], work[MAX_TEAM];
     double partition_us = 0.0;
+    double pack_ms = 0.0;
+    uint16_t *packed = NULL;
     float *x = malloc((size_t)a->cols * sizeof *x);
     float *y = malloc((size_t)a->rows * sizeof *y);
     double *times = malloc((size_t)opt->samples * sizeof *times);
@@ -220,6 +249,16 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
     }
     for (int i = 0; i < a->rows; ++i) y[i] = NAN;
     if (opt->threads) omp_set_dynamic(0);
+    if (opt->compact) {
+        double start = now();
+        packed = malloc((size_t)(a->nnz ? a->nnz : 1) * sizeof *packed);
+        if (!packed || !spmv_pack_indices(a, packed)) {
+            fputs("Could not pack column indices. Need at most 65536 columns.\n", stderr);
+            goto cleanup;
+        }
+        pack_ms = (now() - start) * 1000.0;
+        if (!isfinite(pack_ms) || pack_ms < 0.0) goto cleanup;
+    }
     if (opt->schedule == SPMV_NNZ) {
         /* Estimate setup separately, then reuse the last plan in every call. */
         double start = now();
@@ -228,11 +267,11 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
         partition_us = (now() - start) * 1e6 / PLAN_TRIALS;
         if (!isfinite(partition_us) || partition_us < 0) goto cleanup;
     }
-    if (!run_batch(a, x, y, opt, cuts, opt->warmup)) goto cleanup;
+    if (!run_batch(a, x, y, opt, cuts, packed, opt->warmup)) goto cleanup;
 
     for (int s = 0; s < opt->samples; ++s) {
         double start = now();
-        if (!run_batch(a, x, y, opt, cuts, opt->repeat)) goto cleanup;
+        if (!run_batch(a, x, y, opt, cuts, packed, opt->repeat)) goto cleanup;
         double elapsed = now() - start;
         if (!isfinite(elapsed) || elapsed <= 0.0) {
             fputs("Invalid timer reading. Increase --repeat for tiny inputs.\n", stderr);
@@ -243,38 +282,45 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
 
     double max_error = 0.0, checksum = 0.0;
     if (!verify(a, x, y, &max_error, &checksum)) goto cleanup;
-    if (opt->threads && !compare_serial(a, x, y)) goto cleanup;
+    double max_delta = 0.0;
+    if (opt->threads && !compare_serial(a, x, y, opt->avx2, &max_delta)) goto cleanup;
     const char *kernel = opt->threads ? "openmp" : "serial";
     int team = opt->threads ? opt->threads : 1;
     const char *schedule = opt->threads ? schedules[opt->schedule] : "serial";
     const char *pattern = opt->path ? "file" : patterns[opt->pattern];
     /* A separate untimed invocation observes the per-worker loads. Dynamic
        assignment varies between calls, so these counts describe only this probe. */
-    if (opt->threads) {
+    int vector_nnz = 0;
+    if (opt->avx2)
+        for (int i = 0; i < a->rows; ++i)
+            vector_nnz += (a->row_ptr[i + 1] - a->row_ptr[i]) / 8 * 8;
+    if (opt->threads && !opt->variant) {
         int used = spmv_balanced(a, x, y, team, opt->schedule, opt->chunk, cuts, work);
-        if (used != team || !compare_serial(a, x, y)) {
+        if (used != team || !compare_serial(a, x, y, false, &max_delta)) {
             fputs("Worker load probe failed.\n", stderr);
             goto cleanup;
         }
-    } else {
+        int64_t total = 0;
+        for (int t = 0; t < team; ++t) total += work[t];
+        if (total != a->nnz) {
+            fputs("Worker loads do not sum to nnz.\n", stderr);
+            goto cleanup;
+        }
+    } else if (!opt->threads) {
         work[0] = a->nnz;
     }
-    int64_t total = 0;
-    for (int t = 0; t < team; ++t) total += work[t];
-    if (total != a->nnz) {
-        fputs("Worker loads do not sum to nnz.\n", stderr);
-        goto cleanup;
-    }
+    const char *variant = opt->variant ? opt->variant : (opt->threads ? "scalar32" : "serial");
     if (opt->csv) {
         puts("rows,cols,nnz,warmup,repeat,sample,elapsed_ms,max_abs_error,checksum,kernel,threads,"
-             "pattern,schedule,chunk,partition_us,probe_nnz");
+             "pattern,schedule,chunk,partition_us,probe_nnz,variant,pack_ms,vector_nnz,max_serial_diff");
         for (int i = 0; i < opt->samples; ++i) {
             printf("%d,%d,%d,%d,%d,%d,%.9f,%.12g,%.17g,%s,%d,%s,%s,%d,%.9f,",
                    a->rows, a->cols, a->nnz, opt->warmup, opt->repeat, i + 1,
                    times[i], max_error, checksum, kernel, team, pattern, schedule, opt->chunk,
                    partition_us);
-            for (int t = 0; t < team; ++t) printf("%s%d", t ? "|" : "", work[t]);
-            putchar('\n');
+            if (!opt->variant)
+                for (int t = 0; t < team; ++t) printf("%s%d", t ? "|" : "", work[t]);
+            printf(",%s,%.9f,%d,%.12g\n", variant, pack_ms, vector_nnz, max_delta);
         }
     } else {
         qsort(times, (size_t)opt->samples, sizeof *times, compare_double);
@@ -286,16 +332,22 @@ static bool benchmark(const CsrMatrix *a, const Options *opt) {
         else printf("Generated: pattern=%s mean_per_row=%d seed=%lu\n",
                     pattern, opt->per_row, (unsigned long)opt->seed);
         printf("Schedule=%s | chunk=%d | partition=%.4f us\n", schedule, opt->chunk, partition_us);
-        printf("Untimed worker nnz:");
-        for (int t = 0; t < team; ++t) printf(" %d", work[t]);
-        putchar('\n');
+        if (opt->variant) {
+            printf("Variant=%s | packing=%.6f ms | AVX2 entries=%d\n", variant, pack_ms, vector_nnz);
+        } else {
+            printf("Untimed worker nnz:");
+            for (int t = 0; t < team; ++t) printf(" %d", work[t]);
+            putchar('\n');
+        }
         printf("Warmup=%d samples=%d repeat=%d\n", opt->warmup, opt->samples, opt->repeat);
         printf("Median: %.9f ms/call | %.4f GFLOP/s\n", median, 2.0 * a->nnz / (median * 1e6));
         printf("Validation: PASS | max_abs_error=%.6g | checksum=%.17g\n", max_error, checksum);
-        if (opt->threads) puts("Serial FP32 comparison: exact match");
+        if (opt->avx2) printf("Serial FP32 comparison: max_abs_diff=%.6g\n", max_delta);
+        else if (opt->threads) puts("Serial FP32 comparison: exact match");
     }
     ok = true;
 cleanup:
+    free(packed);
     free(x);
     free(y);
     free(times);
@@ -303,6 +355,10 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--has-avx2")) {
+        puts(spmv_avx2_available() ? "yes" : "no");
+        return 0;
+    }
     Options opt = {.size = 65536, .per_row = 16, .seed = 2026,
                    .warmup = 5, .samples = 9, .repeat = 10};
     if (argc == 2 && !strcmp(argv[1], "--help")) {
@@ -312,6 +368,10 @@ int main(int argc, char **argv) {
     if (!parse_options(argc, argv, &opt)) {
         usage(stderr);
         return 2;
+    }
+    if (opt.avx2 && !spmv_avx2_available()) {
+        fputs("AVX2 is not supported by this build or CPU.\n", stderr);
+        return 1;
     }
 #ifdef _WIN32
     if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
