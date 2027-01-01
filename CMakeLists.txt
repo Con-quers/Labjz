@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Labjz VERSION 1.3 LANGUAGES C)
+project(Labjz VERSION 2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,6 +25,12 @@ target_link_libraries(csr_openmp PUBLIC OpenMP::OpenMP_C)
 
 add_executable(spmv_bench src/benchmark.c)
 target_link_libraries(spmv_bench PRIVATE csr csr_openmp)
+
+add_executable(roof_bench src/roof_bench.c)
+target_link_libraries(roof_bench PRIVATE OpenMP::OpenMP_C)
+if(UNIX)
+    target_link_libraries(roof_bench PRIVATE m)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -114,4 +120,33 @@ if(BUILD_TESTING)
     set_tests_properties(variant_limited PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
     set_tests_properties(packed_too_wide invalid_variant variant_no_team variant_dynamic
         variant_limited PROPERTIES WILL_FAIL TRUE)
+    foreach(variant IN ITEMS avx2_32 avx2_16)
+        add_test(NAME nnz_${variant} COMMAND spmv_bench --threads 4 --schedule nnz
+            --variant ${variant} --pattern clustered --size 1024 --per-row 16 --csv)
+        set_tests_properties(nnz_${variant} PROPERTIES SKIP_REGULAR_EXPRESSION "AVX2 is not supported"
+            PASS_REGULAR_EXPRESSION ",clustered,nnz,0,")
+    endforeach()
+    add_test(NAME nnz_vector_empty COMMAND spmv_bench --threads 4 --schedule nnz
+        --variant avx2_16 --size 3 --per-row 0)
+    add_test(NAME nnz_vector_file COMMAND spmv_bench --threads 4 --schedule nnz
+        --variant avx2_32 --matrix "${CMAKE_CURRENT_SOURCE_DIR}/data/cavity02.mtx")
+    add_test(NAME nnz_vector_limited COMMAND spmv_bench --threads 4 --schedule nnz
+        --variant avx2_32 --size 512)
+    set_tests_properties(nnz_vector_empty nnz_vector_file nnz_vector_limited
+        PROPERTIES SKIP_REGULAR_EXPRESSION "AVX2 is not supported")
+    set_tests_properties(nnz_vector_limited PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2" WILL_FAIL TRUE)
+    add_test(NAME roof_triad COMMAND roof_bench --mode triad --elements 65537
+        --threads 2 --warmup 1 --samples 2 --csv)
+    set_tests_properties(roof_triad PROPERTIES PASS_REGULAR_EXPRESSION ",786444,131074,")
+    foreach(iter IN ITEMS 20001 20000)
+        add_test(NAME compute_${iter} COMMAND roof_bench --mode compute --iterations ${iter}
+            --threads 2 --warmup 1 --samples 2 --csv)
+        set_tests_properties(compute_${iter} PROPERTIES SKIP_REGULAR_EXPRESSION "AVX2 is not supported")
+    endforeach()
+    add_test(NAME roof_bad_mode COMMAND roof_bench --mode none)
+    add_test(NAME roof_crossed COMMAND roof_bench --mode compute --elements 32)
+    add_test(NAME roof_zero COMMAND roof_bench --mode triad --samples 0)
+    add_test(NAME roof_limited COMMAND roof_bench --mode triad --threads 4 --elements 65537)
+    set_tests_properties(roof_limited PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
+    set_tests_properties(roof_bad_mode roof_crossed roof_zero roof_limited PROPERTIES WILL_FAIL TRUE)
 endif()

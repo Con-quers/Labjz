@@ -16,4 +16,9 @@ bool spmv_pack_indices(const CsrMatrix *a, uint16_t *out);
 int spmv_simd(const CsrMatrix *a, const float *x, float *y, int threads,
               bool use_avx2, const uint16_t *packed);
 
+/* Use a plan from spmv_make_cuts for this matrix and exactly this team.
+   The same cuts and optional packed columns can be reused for each new x. */
+int spmv_avx2_partitioned(const CsrMatrix *a, const float *x, float *y, int threads,
+                          const uint16_t *packed, const int *cuts);
+
 #endif

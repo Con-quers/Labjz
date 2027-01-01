@@ -1,14 +1,43 @@
 # Labjz · CSR 稀疏矩阵向量乘法
 
-V1.3 比较两项改动对 `y = Ax` 的影响。AVX2 用八个 FP32 通道计算一行中的乘积，列索引压缩减少每次乘法需要读取的索引字节。实验固定矩阵、线程数和行调度，分别测量每项改动以及两者组合后的耗时。
+V2.0 对照串行、OpenMP 行调度、AVX2 和压缩列索引，并将非零元分区与 AVX2 合用。完整实验在同一台机器上测量 16 种矩阵、94 个配置和两项 Roofline 参考值，比较不同稀疏度和行长分布下的耗时、有效带宽与吞吐量。
 
-历史版本包括 [V1.0 串行基线](https://github.com/Con-quers/Labjz/tree/2cdf81d498cbbcf08073514ac86d0f5b6d898449)、[V1.1 OpenMP 线程数对照](https://github.com/Con-quers/Labjz/tree/3dca90746a9959ddb149e290a569bea4ca95fecb) 和 [V1.2 行长分布与负载均衡](https://github.com/Con-quers/Labjz/tree/d91dabdeec6b824cda7a5ab7f9b51ff97b47e745)。
+历史版本包括 [V1.0 串行基线](https://github.com/Con-quers/Labjz/tree/2cdf81d498cbbcf08073514ac86d0f5b6d898449)、[V1.1 OpenMP 线程数对照](https://github.com/Con-quers/Labjz/tree/3dca90746a9959ddb149e290a569bea4ca95fecb)、[V1.2 行长分布与负载均衡](https://github.com/Con-quers/Labjz/tree/d91dabdeec6b824cda7a5ab7f9b51ff97b47e745) 和 [V1.3 AVX2 与列号压缩](https://github.com/Con-quers/Labjz/tree/8a6a85bc3c160f1f388aabf59e61492b9f7d29a1)。
 
 本项目基于 [eliazonta/SpMV 的 97094d8 版本](https://github.com/eliazonta/SpMV/tree/97094d80f0956ac43f2232784e06a6e225a503af)，沿用 [MIT 许可证](LICENSE.md)。[原始串行核](src/sequential.c)保持不变。新增的 [C11 测量入口](src/benchmark.c) 使用固定输入向量，单独计量乘法循环。原版 `src/main.c` 会在迭代间回填向量，计时范围也包括复制和清零。两种入口的耗时不能直接比较。
 
 ## 复现实验
 
 需要带 OpenMP 运行库的 GCC、CMake 3.16 或更高版本、Ninja 和 Python 3.9 或更高版本。构建和测量只使用 Python 标准库。以下命令在核心仓库根目录执行。
+
+### V2.0 · 综合对照与 Roofline
+
+完整实验使用支持 AVX2 的 x86 CPU 和 8 个工作线程。最大矩阵有 67,108,864 个非零元，仅 FP32 数值和 32 位列号就需要 512 MiB。请预留足够内存。绘图需要 Matplotlib。以下命令生成新结果，默认不限制逻辑处理器编号。
+
+```powershell
+python scripts/run_final.py --output build/final20
+python scripts/verify_final.py build/final20
+python scripts/plot_final.py build/final20
+```
+
+[采集脚本](scripts/run_final.py) 构建 Release、运行 CTest，随后按正序、逆序和轮换顺序测三轮。每轮先测两项参考值，再为各个配置独立启动进程，使用同样的输入生成规则。采集后自动[复核数据](scripts/verify_final.py)。如果两个仓库并列放置，可直接核对[资料仓库](https://github.com/Con-quers/Labjz-materials)内保存的结果。
+
+```powershell
+python scripts/verify_final.py ../Labjz-materials/results/v2.0
+```
+
+本机正式实验使用以下命令。串行用逻辑处理器 2，所有 8 线程实验及两项参考测试用相同的八个逻辑处理器集合。换机后按实际拓扑调整或省略 `--cpu-order`。
+
+```powershell
+python scripts/run_final.py --cpu-order 2 4 6 8 10 12 14 0 --output build/final20-pinned
+```
+
+| 输入 | 测量配置 |
+| --- | --- |
+| 均匀行长，N 取 4,096、65,536、262,144、1,048,576，K 取 4、16、64 | 原始串行、静态、动态（块大小 128 行）、按非零元分区、静态 AVX2 32 位，列数允许时再测静态 AVX2 16 位 |
+| 长行集中和整行打散，N 取 65,536、262,144，平均 K 为 16 | 上述配置再加 `nnz_avx2_32`，列数允许时同时测 `nnz_avx2_16` |
+
+新组合使用 `--schedule nnz --variant avx2_32` 或 `--schedule nnz --variant avx2_16`。先在 CSR 行指针中选取连续行边界，再由每个线程对自己的行执行八路 FP32 乘法和归约。分区、压缩在预热前完成，按进程记录一次。每个线程按行独占写回，避免拆分长行和跨线程归约。若同一行特别长，负载仍可能不均衡。
 
 ### V1.3 · AVX2 与列索引压缩
 
@@ -84,6 +113,7 @@ python scripts/run_baseline.py --cpu 2
 | `samples.csv` | 每批原始毫秒数。对照实验还记录轮次 round 和轮内位置 position |
 | `summary.csv` | 每种配置的单次耗时中位数、MAD、吞吐量和校验结果。对照实验另列相应加速比 |
 | `runs.csv` | 仅 V1.3 生成。每个进程一行，记录轮次、顺序和预热前的列号压缩耗时 |
+| `ceiling_samples.csv`、`ceilings.csv` | 仅 V2.0 生成。两项参考测试的 54 条原始记录、速率中位数和 MAD |
 | `workloads.csv` | 仅调度实验生成。记录每个进程计时后的各线程非零元数、最大值与均值之比及分区耗时 |
 
 可选的 [绘图脚本](scripts/plot_openmp.py) 依赖 Matplotlib，读取完整六档线程数的汇总表。下例使用新的输出目录，重复运行请换目录名。
@@ -102,6 +132,9 @@ cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPIL
 cmake --build build/release
 ctest --test-dir build/release --output-on-failure
 .\build\release\spmv_bench.exe --has-avx2
+.\build\release\spmv_bench.exe --threads 8 --size 65536 --per-row 16 --pattern clustered --schedule nnz --variant avx2_16
+.\build\release\roof_bench.exe --mode triad --threads 8 --csv
+.\build\release\roof_bench.exe --mode compute --threads 8 --csv
 .\build\release\spmv_bench.exe --size 65536 --per-row 64 --threads 8 --variant scalar32
 .\build\release\spmv_bench.exe --size 65536 --per-row 64 --threads 8 --variant avx2_16
 .\build\release\spmv_bench.exe --size 65536 --per-row 16 --seed 2026 --warmup 5 --samples 9 --repeat 32
@@ -123,7 +156,7 @@ ctest --test-dir build/release --output-on-failure
 | `dynamic` | 空闲线程继续领取行块，默认每块 128 行。只有该模式接受 `--chunk` |
 | `nnz` | 在 CSR 行指针中二分查找最接近 `t × nnz / P` 的行边界，线程 t 处理相邻两个边界之间的行 |
 
-[分区算法](src/spmv_balance.c) 使用 64 位整数比较距离。构建边界需要 `O(P log N)` 时间和 `O(P)` 空间。行指针和线程数不变时可重复使用。全空矩阵按行均分，极长的单行可能使部分线程没有任务。三种策略都保留行内求和顺序，每行仅由一个线程覆盖写入 `y[i]`，函数返回前所有线程完成同步。
+[分区算法](src/spmv_balance.c) 使用 64 位整数比较距离。构建边界需要 `O(P log N)` 时间和 `O(P)` 空间。行指针和线程数不变时可重复使用。全空矩阵按行均分，极长的单行可能使部分线程没有任务。使用标量核时，三种调度策略都保留串行的行内求和顺序。每行仅由一个线程覆盖写入 `y[i]`，函数返回前所有线程完成同步。
 
 程序关闭动态调整线程数，每次检查实际参与的线程数。若运行库限制导致人数不足，程序返回错误并停止采集。标量并行输出必须逐行等于原始 FP32 串行结果。所有配置都要通过逐行 FP64 校验。
 
@@ -133,7 +166,7 @@ ctest --test-dir build/release --output-on-failure
 
 ### 向量指令与列索引
 
-[向量核](src/spmv_simd.c) 使用函数级 `target("avx2")`，在运行时检查 CPU 能力。没有对整个程序启用 AVX2 或快速浮点重排。`--has-avx2` 输出 `yes` 或 `no`。若不支持，标量模式仍可用，显式请求 AVX2 时返回错误。`--variant` 必须配合 `--threads`，仅支持静态调度。省略 `--variant` 可运行原有调度实验。
+[向量核](src/spmv_simd.c) 使用函数级 `target("avx2")`，在运行时检查 CPU 能力。没有对整个程序启用 AVX2 或快速浮点重排。`--has-avx2` 输出 `yes` 或 `no`。若不支持，标量模式仍可用，显式请求 AVX2 时返回错误。`--variant` 必须配合 `--threads`，默认静态调度，AVX2 也可用 `--schedule nnz`。省略 `--variant` 可运行原有调度实验。
 
 内层每次从 CSR 连续读取 8 个系数和列号。16 位模式先把列号零扩展到 32 位，再用 `_mm256_i32gather_ps` 读取 x。长行采用两组独立累加器，最后横向求和。行尾不足 8 个元素时逐个累加，空行写零。`vector_nnz` 为各行完整八元组包含的元素总数。每行只有 4 个非零元时该值为零。
 
@@ -152,10 +185,10 @@ AVX2 改变加法结合顺序，因此单独记录与串行 FP32 的最大绝对
 
 | 参数 | 对照实验设置 |
 | --- | --- |
-| 方阵阶数 N | V1.1 和 V1.3 取 4,096、65,536、262,144。V1.2 取后两种 |
-| 平均行长 K | V1.1 和 V1.3 取 4、16、64，仅测固定行长。V1.2 取 16 和 64，各测三种行长分布 |
+| 方阵阶数 N | V1.1 和 V1.3 取 4,096、65,536、262,144。V1.2 取后两种。V2.0 另加 1,048,576 |
+| 平均行长 K | V1.1 和 V1.3 取 4、16、64，仅测固定行长。V1.2 取 16 和 64，各测三种行长分布。V2.0 测三档均匀输入和两档规模的 K=16 非均匀输入 |
 | 输入 | 种子 2026，`nnz = N × K`，稀疏度为 `1 − K / N` |
-| 数据类型 | 数值与向量使用 FP32，行指针和列索引在本机均为 32 位整数 |
+| 数据类型 | 数值与向量使用 FP32，行指针为 32 位整数。列索引默认 32 位，压缩后为 16 位无符号整数 |
 | 计时 | Windows 使用 QueryPerformanceCounter，Linux 使用 CLOCK_MONOTONIC |
 | 采样 | 每轮每配置先预热 5 次，再采样 9 批。每批调用 `max(1, floor(2^25 / nnz))` 次 |
 
@@ -168,6 +201,14 @@ V1.3 为四轮，每个配置共 36 批。四种计算方式在同一档线程�
 3. 每条存储记录按一次乘法和一次加法计，`GFLOP/s = 2 × nnz / (median_ms × 10^6)`。
 4. `speedup_vs_serial` 为同一输入的串行中位耗时除以本配置中位耗时，V1.1 脚本中名为 `speedup`。并行效率为该加速比除以线程数。V1.2 另列 `speedup_vs_static`，分子换成同一输入、同一线程数的静态调度中位耗时，串行配置的这一列留空。
 5. 每轮每配置采样后，使用双精度累加得到各行参考值。允许误差为 `1e-6 + 1e-5 × Σ|aᵢⱼ xⱼ|`。非有限结果或任一行超差会使程序失败。原始表中的 `max_abs_error` 和 `checksum` 为该进程最终输出的校验信息，同一进程的九批共享这两个值。
+
+### V2.0 · 模型和读表方法
+
+每个 SpMV 配置 3 轮共 27 批。`samples.csv` 的 `pack_ms`、`partition_us`、校验值和误差由同一进程的 9 批共享。`summary.csv` 中的准备成本各取三轮中位数，`speedup_vs_serial` 和 `speedup_vs_static` 均使用本次相同输入的对照。`static` 指 8 线程 32 位标量核。串行配置不计算相对静态加速比或 8 线程 Roofline 比值。
+
+1. [测量参考值](src/roof_bench.c)时每轮预热 3 次，采 9 次，计时外逐项验证。`triad` 在三个 FP32 数组上计算 `a = b + 1.5 × c`，每个数组含 2²⁵ 个元素，总计 384 MiB。每个元素计两读一写，共 12 字节。`compute` 每线程使用 12 组独立的八路向量，迭代 2²³ 次，每轮分开做乘法和加法。两者分别取 27 个速率的中位数 B 和 P。
+2. 每次 SpMV 计 `F = 2 × nnz` 次浮点运算。模型假设 CSR 数组、x 和 y 各传输一次，`Q = (4 + 列号字节数) × nnz + 4 × (3N + 1)`。`intensity = F / Q`，`bandwidth_gbs = Q / (median_ms × 10⁶)`。这里的 Q 比 V1.3 的 `csr_bytes` 多计了两个向量。
+3. 8 线程经验参考值 `roof_gflops = min(P, B × intensity)`，`roof_ratio` 为实测 GFLOP/s 除以该参考值。模型没有统计缓存行重复读取、写分配或跨次缓存复用。小矩阵可能超过以大数组测出的参考线，不对比值截顶。原始 Roofline 模型使用 DRAM 流量，详见 [Williams 等人的论文，第 3 节](https://people.eecs.berkeley.edu/~kubitron/courses/cs252-S09/handouts/papers/RooflineVyNoYellow.pdf)。
 
 ### V1.3 · 吞吐量和转换成本
 

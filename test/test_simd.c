@@ -1,6 +1,7 @@
 #include "csr_input.h"
 #include "sequential.h"
 #include "spmv_simd.h"
+#include "spmv_balance.h"
 
 #include <math.h>
 #include <omp.h>
@@ -49,6 +50,8 @@ static void compare_kernels(const CsrMatrix *a)
     bool avx2 = spmv_avx2_available();
     if (!avx2) CHECK(spmv_simd(a, x, y, 1, true, NULL) == 0);
     for (int p = 1; p <= 4; p *= 2) {
+        int cuts[5];
+        CHECK(spmv_make_cuts(a->row_ptr, a->rows, p, cuts));
         for (int mode = 0; mode < 4; ++mode) {
             bool vector = (mode & 1) != 0, narrow = (mode & 2) != 0;
             if ((vector && !avx2) || (narrow && !fits)) continue;
@@ -62,6 +65,13 @@ static void compare_kernels(const CsrMatrix *a)
                 spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, serial);
                 CHECK(spmv_simd(&input, x, y, p, vector, narrow ? packed : NULL) == p);
                 check_rows(a, x, y, serial, vector);
+                if (vector) {
+                    float balanced[ROWS];
+                    for (int i = 0; i < a->rows; ++i) balanced[i] = NAN;
+                    CHECK(spmv_avx2_partitioned(&input, x, balanced, p,
+                                                narrow ? packed : NULL, cuts) == p);
+                    for (int i = 0; i < a->rows; ++i) CHECK(balanced[i] == y[i]);
+                }
             }
         }
     }
@@ -83,6 +93,11 @@ int main(void)
     }
     CsrMatrix mixed = {ROWS, COLS, ENTRIES, ptr, col, val};
     compare_kernels(&mixed);
+
+    int broken[] = {0, 31, 30, ROWS};
+    float unused[1] = {0};
+    CHECK(!spmv_avx2_partitioned(&mixed, unused, unused, 3, NULL, broken));
+    CHECK(!spmv_avx2_partitioned(&mixed, unused, unused, 1, NULL, NULL));
 
     int zeros[] = {0, 0, 0, 0};
     CsrMatrix empty = {3, 7, 0, zeros, NULL, NULL};

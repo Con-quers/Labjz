@@ -80,8 +80,20 @@ static inline AVX2_TARGET float dot_avx2(const float *values, const float *x,
 /* Each OpenMP worker enters the AVX2 target function once per SpMV call.
    The outer parallel region and runtime dispatch remain baseline code. */
 static AVX2_TARGET void avx2_rows(const CsrMatrix *a, const float *x, float *y,
-                                  const uint16_t *packed)
+                                  const uint16_t *packed, const int *cuts)
 {
+    if (cuts) {
+        int t = omp_get_thread_num();
+        int begin = cuts[t], end = cuts[t + 1];
+        if (packed) {
+            for (int i = begin; i < end; ++i)
+                y[i] = dot_avx2(a->values, x, NULL, packed, a->row_ptr[i], a->row_ptr[i + 1]);
+        } else {
+            for (int i = begin; i < end; ++i)
+                y[i] = dot_avx2(a->values, x, a->col_ind, NULL, a->row_ptr[i], a->row_ptr[i + 1]);
+        }
+        return;
+    }
     if (packed) {
         #pragma omp for schedule(static) nowait
         for (int i = 0; i < a->rows; ++i)
@@ -94,8 +106,8 @@ static AVX2_TARGET void avx2_rows(const CsrMatrix *a, const float *x, float *y,
 }
 #endif
 
-int spmv_simd(const CsrMatrix *a, const float *x, float *y, int threads,
-              bool use_avx2, const uint16_t *packed)
+static int dispatch(const CsrMatrix *a, const float *x, float *y, int threads,
+                    bool use_avx2, const uint16_t *packed, const int *cuts)
 {
     if (!a || !x || !y || !a->row_ptr || threads < 1 || a->rows < 1 || a->cols < 1 ||
         a->nnz < 0 || (a->nnz && (!a->values || (!packed && !a->col_ind))) ||
@@ -106,12 +118,13 @@ int spmv_simd(const CsrMatrix *a, const float *x, float *y, int threads,
 
     int team = 0;
     #pragma omp parallel num_threads(threads) default(none) \
-        shared(a, x, y, packed, use_avx2, team)
+        shared(a, x, y, packed, use_avx2, team, threads, cuts)
     {
         if (omp_get_thread_num() == 0) team = omp_get_num_threads();
 #ifdef AVX2_TARGET
         if (use_avx2) {
-            avx2_rows(a, x, y, packed);
+            if (omp_get_num_threads() == threads)
+                avx2_rows(a, x, y, packed, cuts);
         } else
 #endif
         {
@@ -125,4 +138,20 @@ int spmv_simd(const CsrMatrix *a, const float *x, float *y, int threads,
         }
     }
     return team;
+}
+
+int spmv_simd(const CsrMatrix *a, const float *x, float *y, int threads,
+              bool use_avx2, const uint16_t *packed)
+{
+    return dispatch(a, x, y, threads, use_avx2, packed, NULL);
+}
+
+int spmv_avx2_partitioned(const CsrMatrix *a, const float *x, float *y, int threads,
+                          const uint16_t *packed, const int *cuts)
+{
+    if (!cuts || threads < 1 || !a || cuts[0] != 0 || cuts[threads] != a->rows)
+        return 0;
+    for (int t = 0; t < threads; ++t)
+        if (cuts[t] > cuts[t + 1]) return 0;
+    return dispatch(a, x, y, threads, true, packed, cuts);
 }

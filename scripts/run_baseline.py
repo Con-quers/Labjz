@@ -92,16 +92,18 @@ def metadata():
                "src/spmv_omp.c", "include/spmv_omp.h", "scripts/run_openmp.py",
                "src/spmv_balance.c", "include/spmv_balance.h", "test/test_balance.c",
                "scripts/run_balance.py", "include/spmv_simd.h", "src/spmv_simd.c",
-               "test/test_simd.c", "scripts/run_simd.py")
+               "test/test_simd.c", "scripts/run_simd.py",
+               "src/roof_bench.c", "scripts/run_final.py")
     hashes = {s: hashlib.sha256((ROOT / s).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
               for s in sources}
     versions = {name: subprocess.check_output([path, "--version"], text=True).splitlines()[0]
                 for name, path in (("gcc", compiler), ("cmake", "cmake"), ("ninja", "ninja"))}
-    return {"version": "V1.3", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    return {"version": "V2.0", "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             **machine(), "python": platform.python_version(), **versions,
             "compiler_flags": flags("sequential.c"), "openmp_flags": flags("spmv_omp.c"),
             "balance_flags": flags("spmv_balance.c"),
             "simd_flags": flags("spmv_simd.c"),
+            "reference_flags": flags("roof_bench.c"),
             "precision": "FP32",
             "timer": "QueryPerformanceCounter" if os.name == "nt" else "CLOCK_MONOTONIC",
             "source_sha256_lf": hashes}

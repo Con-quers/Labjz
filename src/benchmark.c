@@ -48,7 +48,7 @@ static void usage(FILE *out) {
         "Input file: rows cols entries, followed by 1-based row column value triples.\n"
         "Default: original serial kernel. --threads P uses OpenMP, including P=1.\n"
         "P must be 1..256. Default schedule is static. Dynamic chunk defaults to 128 rows.\n"
-        "Variants require --threads and static scheduling. 16-bit indices need cols <= 65536.\n"
+        "Variants require --threads. Use static, or nnz with AVX2. 16-bit indices need cols <= 65536.\n"
         "Use --has-avx2 to check runtime support. AVX2 is never silently emulated.\n"
         "For clustered/shuffled: N divisible by 8, K divisible by 4, 25*K/4 <= N.\n"
         "K is the average entries per row. Each sample times R calls with fixed x.\n");
@@ -124,7 +124,8 @@ static bool parse_options(int argc, char **argv, Options *opt) {
         }
     }
     if (has_schedule && !opt->threads) return false;
-    if (opt->variant && (!opt->threads || opt->schedule != SPMV_STATIC)) return false;
+    if (opt->variant && (!opt->threads || (opt->schedule != SPMV_STATIC &&
+        !(opt->avx2 && opt->schedule == SPMV_NNZ)))) return false;
     if (opt->chunk && opt->schedule != SPMV_DYNAMIC) return false;
     if (!opt->chunk && opt->schedule == SPMV_DYNAMIC) opt->chunk = 128;
     if (opt->path) return !generated;
@@ -210,9 +211,13 @@ static bool run_batch(const CsrMatrix *a, const float *x, float *y,
             spmv_csr(a->row_ptr, a->col_ind, a->values, a->rows, x, y);
     } else {
         for (int i = 0; i < count; ++i) {
-            int team = opt->variant
-                ? spmv_simd(a, x, y, threads, opt->avx2, packed)
-                : spmv_balanced(a, x, y, threads, opt->schedule, opt->chunk, cuts, NULL);
+            int team;
+            if (!opt->variant)
+                team = spmv_balanced(a, x, y, threads, opt->schedule, opt->chunk, cuts, NULL);
+            else if (opt->schedule == SPMV_NNZ)
+                team = spmv_avx2_partitioned(a, x, y, threads, packed, cuts);
+            else
+                team = spmv_simd(a, x, y, threads, opt->avx2, packed);
             if (team != threads) {
                 fprintf(stderr, "Requested %d threads, OpenMP supplied %d. Check OMP_THREAD_LIMIT.\n",
                         threads, team);
